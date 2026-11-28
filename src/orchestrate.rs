@@ -2655,7 +2655,58 @@ fn verify_trials(
                             (final_wcs.clone(), rms_px, rms_arcsec)
                         }
                     }
-                    None => (final_wcs.clone(), rms_px, rms_arcsec),
+                    None => {
+                        // The guarded refined (annealed) fit can be refused
+                        // where the uniform-weight fit on the pass-1 positions
+                        // is not (a weighted linear term just above the limit).
+                        // Try that guarded raw fit and keep it if it stands and
+                        // does not worsen the linear fit: the precise profile
+                        // is no worse than the fast one on any frame.
+                        let raw_fallback = if star_sigmas.is_some() {
+                            image_pts_raw.and_then(|raw_pts| {
+                                let w_raw = crate::sip::fit_sip(
+                                    &final_wcs,
+                                    &verify_stars,
+                                    raw_pts,
+                                    width,
+                                    height,
+                                    tol_px,
+                                    cfg.sip_order,
+                                )?;
+                                let t2 = Instant::now();
+                                let (si_raw, srss_raw, _) = count_inliers(
+                                    &w_raw,
+                                    &verify_stars,
+                                    raw_pts,
+                                    width,
+                                    height,
+                                    tol_px,
+                                );
+                                TimingProfile::add(&timing.count_inliers_ns, t2.elapsed());
+                                timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
+                                let srms_raw = if si_raw > 0 {
+                                    (srss_raw / si_raw as f64).sqrt()
+                                } else {
+                                    f64::MAX
+                                };
+                                Some((w_raw, srms_raw))
+                            })
+                        } else {
+                            None
+                        };
+                        match raw_fallback {
+                            Some((w_raw, srms_raw)) if srms_raw <= rms_px => {
+                                tracing::debug!(
+                                    frame = %frame_name,
+                                    rms_linear_px = rms_px,
+                                    rms_raw_px = srms_raw,
+                                    "SIP fit applied — refined fit refused, pass-1 fit kept"
+                                );
+                                (w_raw, srms_raw, srms_raw * final_scale)
+                            }
+                            _ => (final_wcs.clone(), rms_px, rms_arcsec),
+                        }
+                    }
                 }
             } else {
                 (final_wcs.clone(), rms_px, rms_arcsec)

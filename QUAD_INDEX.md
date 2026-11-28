@@ -233,7 +233,10 @@ uses the index too.
    scale, rotation and parity). Chance matches scatter; a true field repeats.
 3. Verification is the same pipeline as the spiral: seed inliers and log-odds,
    refit, SIP, then the decision: the Bayes factor of the final WCS over the
-   image stars, accepted at 10^9 to 1 (`log10_odds` ≥ 9).
+   image stars, accepted at 10^9 to 1 (`log10_odds` ≥ 9). The SIP step is
+   judged by the stars the final fit rests on: it is skipped when they fill one
+   row or one column of a 3x3 grid over the frame, and a fit with a linear term
+   above 0.01 is discarded where they leave part of the frame uncovered.
 4. If no hypothesis verifies, the spiral runs only where the index did not
    look:
    - rungs of 6° and wider, which are cheap and catch wide lenses whose

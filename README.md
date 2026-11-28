@@ -151,7 +151,10 @@ In use: solvemyastro is the only solver Athenaeum ships. The catalog cache,
 blind and hinted solving, the pixel-space SIP distortion fit (sub-pixel on
 13/14 bench frames), the opt-in precise profile and frame-to-frame
 registration are all functional and held by a corpus gate against a frozen
-baseline.
+baseline. The SIP fit is held to what it can model: the guards look at the
+stars the final fit rests on, and the fit is skipped when they fill only one row
+or one column of a 3x3 grid over the frame, or when its linear terms exceed 0.01
+while they leave part of the frame uncovered (the linear WCS stands).
 
 Released by tag from this repository; `rustafits` is a version dependency
 (`1.9.1`), so the crate builds on its own. See `CHANGELOG.md`.
