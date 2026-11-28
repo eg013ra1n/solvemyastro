@@ -10,17 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The final distortion (SIP) fit no longer bends a solution that rests on stars
-  in one band of the frame, and no longer lets the distortion polynomial repair
-  a wrong scale or offset. The guards look at the stars the final fit rests on,
-  not at the first rough pass that only seeds it: a final fit whose stars fill
-  only one row or one column of a 3x3 grid over the frame gets no SIP, and one
+  in one row or one column of the frame, and no longer lets the distortion
+  polynomial repair a wrong scale, rotation or skew. The guards look at the
+  stars the final fit rests on, not at the first rough pass that only seeds
+  it: a final fit whose stars fill only one row or one column of a 3x3 grid
+  over the frame (a band along a diagonal is not caught) gets no SIP, and one
   whose linear terms exceed 0.01 is discarded where those stars leave part of
   the frame uncovered; the linear WCS stands in both cases. A strongly
   distorted frame whose rough pass saw only a column of stars still gets its
-  fit, because the final pass sees the whole frame. What a user could have
+  fit, because the final pass sees the whole frame. The precise profile, when
+  its refined fit is refused by a guard, tries the guarded fit on the first
+  pass's positions before giving up on SIP. `fit_sip` and `fit_sip_annealed`
+  document every case in which they return `None`. What a user could have
   seen: a solution right at the centre of the frame but tens to hundreds of
-  pixels off at its edge. Measured on a 440-frame library: no speed change, no
-  outcome changed, one frame that matched 157 stars now matches 401.
+  pixels off at its edge. Measured on the library: <controller>
 
 ## [0.4.0] — 2026-11-27
 

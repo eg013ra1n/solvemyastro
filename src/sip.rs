@@ -113,8 +113,10 @@ const SIP_COVERAGE_GRID: usize = 3;
 /// A grid cell counts as covered when it holds at least this many pairs. A
 /// pair set whose covered cells fill one row or one column of the grid (a
 /// band) gets no SIP: a cubic fitted over a band is unconstrained across it
-/// and bends the frame's edges. Measured on the lab frames: the overfits were
-/// all bands; no good solve of the 440-frame library was one.
+/// and bends the frame's edges. Measured: the band test caught release:28858's
+/// one-column overfit; the 63902 and 28940 overfits covered 3 to 8 cells and
+/// were caught by the linear-part guard instead; no good solve of the 440-frame
+/// library was a band. A band along a diagonal of the grid is not seen.
 const SIP_COVERAGE_MIN_PAIRS: u32 = 2;
 
 /// The largest linear coefficient a fitted SIP may carry. A polynomial whose
@@ -124,7 +126,8 @@ const SIP_COVERAGE_MIN_PAIRS: u32 = 2;
 /// carried 0.033 and 0.081.
 const SIP_LINEAR_MAX: f64 = 0.01;
 
-/// The largest forward linear coefficient of a fitted SIP.
+/// The largest forward linear coefficient of a fitted SIP. A NaN coefficient
+/// makes the result NaN (it is never dropped by `max`).
 fn linear_max(wcs: &WcsSolution) -> f64 {
     let Some((a, b)) = wcs.sip_forward.as_ref() else {
         return 0.0;
@@ -132,7 +135,11 @@ fn linear_max(wcs: &WcsSolution) -> f64 {
     let at = |s: &SipCoefficients, i: usize, j: usize| -> f64 {
         s.coeffs.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0).abs()
     };
-    at(a, 1, 0).max(at(a, 0, 1)).max(at(b, 1, 0)).max(at(b, 0, 1))
+    let v = [at(a, 1, 0), at(a, 0, 1), at(b, 1, 0), at(b, 0, 1)];
+    if v.iter().any(|x| x.is_nan()) {
+        return f64::NAN;
+    }
+    v.iter().copied().fold(0.0, f64::max)
 }
 
 /// The guards, applied to the FINAL fit only and judged by the pairs that fit
@@ -153,6 +160,7 @@ fn linear_max(wcs: &WcsSolution) -> f64 {
 /// A refusal returns `None`: there is no fallback to the stage-1 fit, the
 /// bootstrap of the same band. When stage 2 cannot run, the stage-1 fit is the
 /// final fit and is judged here too, by its own pairs.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn guard_final(
     fit: WcsSolution,
     stage: &'static str,
@@ -167,7 +175,8 @@ fn guard_final(
     let full = usize::from(cov.cells) >= SIP_COVERAGE_GRID * SIP_COVERAGE_GRID;
     let guard = if band {
         "band"
-    } else if lin > SIP_LINEAR_MAX && !full {
+    } else if !(lin <= SIP_LINEAR_MAX) && !full {
+        // `!(<=)`, not `>`: a NaN linear term is refused too.
         "linear"
     } else {
         "none"
@@ -249,9 +258,19 @@ fn eval_sip_poly(sip: &SipCoefficients, u: f64, v: f64) -> f64 {
 }
 
 /// Fit SIP forward (A/B) and reverse (AP/BP) in **pixel space**.
-/// Returns `Some(WcsSolution)` with SIP populated, or `None` if there are
-/// too few pairs or the fit is numerically singular (caller keeps the
-/// linear WCS — still a valid solve).
+/// Returns `Some(WcsSolution)` with SIP populated, or `None` (the caller keeps
+/// the linear WCS, still a valid solve) when:
+/// - there are too few pairs (fewer than 12 at the generous tolerance) or the
+///   fit is numerically singular;
+/// - the final fit rests on a band: its pairs' 3 x 3 coverage of the frame is
+///   one row or one column of the grid;
+/// - the final fit is a repairing one: its largest forward linear coefficient
+///   (`A_1_0`, `A_0_1`, `B_1_0`, `B_0_1`) exceeds 0.01 while its pairs leave
+///   part of the 3 x 3 grid uncovered.
+///
+/// The 0.01 limit assumes CRPIX at the frame centre, as the pipeline sets it: a
+/// CRPIX far off the centre turns a genuine quadratic term into a large linear
+/// one at the frame's far side.
 pub fn fit_sip(
     wcs: &WcsSolution,
     cat_stars: &[CatalogStar],
@@ -466,8 +485,18 @@ pub fn fit_sip(
 /// # Returns
 ///
 /// `Some(WcsSolution)` with SIP populated (caller's "no worse than linear"
-/// guard decides whether to keep it), or `None` if there are too few pairs
-/// or the SVD is singular.
+/// guard decides whether to keep it), or `None` (the caller keeps the linear
+/// WCS) when:
+/// - there are too few pairs (fewer than 12 at the generous tolerance) or the
+///   SVD is singular;
+/// - the final fit rests on a band: the pairs it was made from cover one row or
+///   one column of the frame's 3 x 3 grid;
+/// - the final fit is a repairing one: its largest forward linear coefficient
+///   exceeds 0.01 while those pairs leave part of the 3 x 3 grid uncovered.
+///
+/// The 0.01 limit assumes CRPIX at the frame centre, as the pipeline sets it: a
+/// CRPIX far off the centre turns a genuine quadratic term into a large linear
+/// one at the frame's far side.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_sip_annealed(
     linear_wcs: &WcsSolution,
@@ -1238,6 +1267,72 @@ mod tests {
             }
             assert!(worst < 1.0, "{name}: worst residual {worst} px");
         }
+    }
+
+    /// R2 is NaN-safe: a NaN linear term is refused, not let through because
+    /// `NaN > 0.01` is false.
+    #[test]
+    fn a_nan_linear_term_is_refused() {
+        let (w, h) = (2000.0, 2000.0);
+        let wcs = make_linear_wcs(1.0, w, h);
+        // Two rows, every column: 6 of 9 cells, not a band.
+        let pts = grid_points(8, 6, 50.0, 1950.0, 50.0, 1300.0);
+        assert_eq!(coverage_cells(pts.iter().copied(), w, h).cells, 6);
+        let with_a10 = |a10: f64| {
+            let mut c = vec![vec![0.0; 4]; 4];
+            c[1][0] = a10;
+            let sip = SipCoefficients { order: 3, coeffs: c };
+            let zero = SipCoefficients { order: 3, coeffs: vec![vec![0.0; 4]; 4] };
+            WcsSolution { sip_forward: Some((sip, zero.clone())), sip_reverse: Some((zero.clone(), zero)), ..wcs.clone() }
+        };
+        let judge = |fit: WcsSolution| guard_final(fit, "test", pts.iter().copied(), pts.len(), w, h);
+        assert!(judge(with_a10(0.0)).is_some(), "a zero linear part is kept");
+        assert!(judge(with_a10(0.5)).is_none(), "a large linear part is refused");
+        assert!(linear_max(&with_a10(f64::NAN)).is_nan(), "NaN is not dropped");
+        assert!(judge(with_a10(f64::NAN)).is_none(), "a NaN linear term is refused");
+    }
+
+    /// The clipped refit is judged by the pairs it was made from, not by the
+    /// whole stage-2 set. 96 centre-column stars on the true positions (sigma
+    /// between 0.5 and 3.5 px, so the weights differ) and 6 stars in the left
+    /// column, detected 3 px and -1 px off in turn and weighted 6 times a unit
+    /// star: the stage-2 set covers two columns (no band), the 3-sigma clip
+    /// removes the six, and the refit on the column is better on the whole set,
+    /// so the final fit rests on one column and is refused. Judged by the
+    /// stage-2 set it would be kept. (The weights are what let the refit win on
+    /// the whole set: an unweighted fit is that set's least-squares optimum.)
+    #[test]
+    fn a_clipped_refit_that_leaves_one_column_is_refused() {
+        let (w, h) = (2000.0, 2000.0);
+        let wcs = make_linear_wcs(1.0, w, h);
+        let mut pts = grid_points(8, 12, 0.4 * w, 0.6 * w, 50.0, 1950.0);
+        for k in 0..6 {
+            pts.push((520.0, 1000.0 + 12.0 * k as f64));
+        }
+        let n_out = 6;
+        let (cat, mut img) = synth(&wcs, &pts, |_, _| (0.0, 0.0));
+        let n = img.len();
+        for (k, p) in img.iter_mut().skip(n - n_out).enumerate() {
+            p.0 += if k % 2 == 0 { 3.0 } else { -1.0 };
+        }
+        let sigma_out = (1.0f64 / 6.0).sqrt();
+        let sigmas: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                if i >= n - n_out {
+                    (sigma_out, sigma_out)
+                } else {
+                    let sc = 0.5 + 3.0 * ((i as f64 * 0.618_033_988_7).fract());
+                    (sc, sc)
+                }
+            })
+            .collect();
+        // The stage-2 set alone is no band.
+        let c = coverage_cells(pts.iter().copied(), w, h);
+        assert!(c.rows > 1 && c.cols > 1, "the whole set is no band: {c:?}");
+        let c = coverage_cells(pts.iter().take(n - n_out).copied(), w, h);
+        assert_eq!(c.cols, 1, "the clipped set is one column: {c:?}");
+        let fit = fit_sip_annealed(&wcs, &cat, &img, Some(&sigmas), w, h, 4.0, 3);
+        assert!(fit.is_none(), "a clipped refit resting on one column is refused");
     }
 
     #[test]
