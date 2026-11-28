@@ -23,7 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass's positions before giving up on SIP. `fit_sip` and `fit_sip_annealed`
   document every case in which they return `None`. What a user could have
   seen: a solution right at the centre of the frame but tens to hundreds of
-  pixels off at its edge. Measured on the library: <controller>
+  pixels off at its edge. Measured against 0.4.0 on 3 209 real frames, re-solved
+  with their stored solutions as hints: every frame solves to the same answer;
+  on one frame the solver no longer accepts a fit resting on a single column of
+  stars (157 matched) and finds the full fit (401 matched); 13 frames move by
+  at most 1.4 px with the same matches; the solve time is unchanged (890.6 s and
+  890.8 s for the whole set; blind solves the same within the disk's noise).
 
 ## [0.4.0] — 2026-11-27
 
