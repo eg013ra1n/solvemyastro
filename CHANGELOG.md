@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in one band of the frame, and no longer lets the distortion polynomial repair
   a wrong scale or offset. A pair set that fills only one row or one column of a
   3x3 grid over the frame gets no SIP, and a fit whose linear terms exceed 0.01
-  is discarded; the linear WCS stands in both cases. What a user could have
+  is discarded where the matched stars leave part of the frame uncovered (a
+  strong distortion over the whole frame keeps its fit); the linear WCS stands
+  in both cases. What a user could have
   seen: a solution right at the centre of the frame but tens to hundreds of
   pixels off at its edge. Measured on a 440-frame library: no speed change, no
   outcome changed, one frame that matched 157 stars now matches 401.

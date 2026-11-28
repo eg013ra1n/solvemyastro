@@ -153,7 +153,8 @@ blind and hinted solving, the pixel-space SIP distortion fit (sub-pixel on
 registration are all functional and held by a corpus gate against a frozen
 baseline. The SIP fit is held to what it can model: it is skipped when the
 matched stars fill only one row or one column of a 3x3 grid over the frame, and
-a fit whose linear terms exceed 0.01 is discarded (the linear WCS stands).
+a fit whose linear terms exceed 0.01 is discarded where the matched stars leave part
+of the frame uncovered (the linear WCS stands).
 
 Released by tag from this repository; `rustafits` is a version dependency
 (`1.9.1`), so the crate builds on its own. See `CHANGELOG.md`.

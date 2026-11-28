@@ -154,13 +154,28 @@ fn linear_max(wcs: &WcsSolution) -> f64 {
 }
 
 /// Guard R2 (a repairing fit): a fit whose forward linear terms exceed
-/// [`SIP_LINEAR_MAX`] is discarded.
-fn guard_linear(fit: WcsSolution, stage: &'static str) -> Option<WcsSolution> {
+/// [`SIP_LINEAR_MAX`] is discarded, but only where the pairs it was fitted to
+/// leave part of the frame uncovered (fewer than [`SIP_COVERAGE_GRID`]² cells).
+/// A polynomial is trusted to carry a large linear part only where it
+/// interpolates over the whole frame; over a partial coverage it extrapolates,
+/// and a large linear part there is a wrong linear WCS being repaired. Measured:
+/// the lab overfits had 3 to 8 covered cells, and R2 fired only on harmless
+/// fits at 9 of 9.
+fn guard_linear(
+    fit: WcsSolution,
+    stage: &'static str,
+    points: impl IntoIterator<Item = (f64, f64)>,
+    width: f64,
+    height: f64,
+) -> Option<WcsSolution> {
     let lin = linear_max(&fit);
-    let repairing = lin > SIP_LINEAR_MAX;
+    let cells = coverage_cells(points, width, height).cells;
+    let full = usize::from(cells) >= SIP_COVERAGE_GRID * SIP_COVERAGE_GRID;
+    let repairing = lin > SIP_LINEAR_MAX && !full;
     tracing::debug!(
         stage,
         lin,
+        cells,
         guard = if repairing { "linear" } else { "none" },
         "sip fit"
     );
@@ -380,7 +395,7 @@ pub fn fit_sip(
         }
     };
     let (a, b, ap, bp) = fit_from(&pairs1, ord1)?;
-    let stage1 = guard_linear(with_sip(a, b, ap, bp), "stage1")?;
+    let stage1 = guard_linear(with_sip(a, b, ap, bp), "stage1", pairs1.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)), width, height)?;
 
     // Stage 2: re-project with the fitted SIP, re-match at the tight tolerance
     // (now valid — SIP removed the distortion), refit from the cleaner set.
@@ -394,7 +409,7 @@ pub fn fit_sip(
         height,
     ) {
         if let Some((a2, b2, ap2, bp2)) = fit_from(&pairs2, ord2) {
-            if let Some(fit2) = guard_linear(with_sip(a2, b2, ap2, bp2), "stage2") {
+            if let Some(fit2) = guard_linear(with_sip(a2, b2, ap2, bp2), "stage2", pairs2.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)), width, height) {
                 return Some(fit2);
             }
         }
@@ -692,7 +707,7 @@ pub fn fit_sip_annealed(
         }
     };
     // Stage 1: weighted fit (no σ-clip — keep consistent with fit_sip Stage 1).
-    let stage1_wcs = guard_linear(fit_weighted(&pairs1, ord1)?, "stage1")?;
+    let stage1_wcs = guard_linear(fit_weighted(&pairs1, ord1)?, "stage1", pairs1.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)), width, height)?;
 
     // -----------------------------------------------------------------------
     // Stage 2: tight tolerance vs. the stage-1 SIP.
@@ -707,11 +722,11 @@ pub fn fit_sip_annealed(
         width,
         height,
     ) {
-        if let Some(wcs2) = fit_weighted(&pairs2, ord2).and_then(|w| guard_linear(w, "stage2")) {
+        if let Some(wcs2) = fit_weighted(&pairs2, ord2).and_then(|w| guard_linear(w, "stage2", pairs2.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)), width, height)) {
             // σ-clip + conditional refit (only if it improves on full set). A
             // clipped refit the guard discards leaves the unclipped fit.
             let clipped = maybe_clip_refit(&pairs2, wcs2.clone(), ord2);
-            return Some(guard_linear(clipped, "clip").unwrap_or(wcs2));
+            return Some(guard_linear(clipped, "clip", pairs2.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)), width, height).unwrap_or(wcs2));
         }
     }
     // Stage 2 failed: fall back to stage 1.
@@ -782,7 +797,8 @@ mod tests {
         let crpix = wcs.crpix;
         // True SIP A coefficient (order-2 quadratic distortion in u).
         // A_2_0: distortion = 2e-5 · u²  (about 16 px at the edge: a real
-        // distortion, small enough that no linear term has to repair the WCS).
+        // distortion, small enough that the stars still match across the frame
+        // at the generous tolerance, so the pairs are no band).
         let a20_true = 2e-5_f64;
 
         // Place 60 catalog stars on a regular grid, compute distorted pixel
@@ -1082,13 +1098,48 @@ mod tests {
         let truth = make_linear_wcs(1.0, w, h);
         // The detections are the true WCS's; the fit is started from a linear
         // WCS 6 % off in scale, so the SIP would have to absorb a linear term
-        // near 0.06.
-        let pts = grid_points(8, 8, 100.0, 1900.0, 100.0, 1900.0);
+        // near 0.06. The detections cover 6 of the 9 cells (two rows, every
+        // column), so the guard applies.
+        let pts = grid_points(8, 6, 100.0, 1900.0, 100.0, 1300.0);
+        assert_eq!(coverage_cells(pts.iter().copied(), w, h).cells, 6);
         let (cat, img) = synth(&truth, &pts, |_, _| (0.0, 0.0));
         let wrong = make_linear_wcs(1.06, w, h);
         let (a, b) = both(&wrong, &cat, &img, w, h, 15.0);
         assert!(a.is_none(), "a repairing fit is discarded");
         assert!(b.is_none(), "annealed: a repairing fit is discarded");
+    }
+
+    /// A strong distortion with a real linear part: 3 % and 2.5 % of the offset
+    /// from CRPIX plus a quadratic term.
+    fn strong(u: f64, v: f64) -> (f64, f64) {
+        (0.03 * u + 5e-6 * u * u, 0.025 * v + 3e-6 * u * v)
+    }
+
+    #[test]
+    fn a_strong_distortion_over_the_whole_frame_keeps_its_fit() {
+        let (w, h) = (2000.0, 2000.0);
+        let wcs = make_linear_wcs(1.0, w, h);
+        let pts = grid_points(8, 8, 50.0, 1950.0, 50.0, 1950.0);
+        assert_eq!(coverage_cells(pts.iter().copied(), w, h).cells, 9);
+        let (cat, img) = synth(&wcs, &pts, strong);
+        let (a, b) = both(&wcs, &cat, &img, w, h, 10.0);
+        let fit = a.expect("a full-frame fit keeps its SIP");
+        assert!(linear_max(&fit) >= 0.02, "linear part {}", linear_max(&fit));
+        let fit = b.expect("annealed: a full-frame fit keeps its SIP");
+        assert!(linear_max(&fit) >= 0.02, "annealed linear part {}", linear_max(&fit));
+    }
+
+    #[test]
+    fn a_strong_linear_part_over_part_of_the_frame_is_refused() {
+        let (w, h) = (2000.0, 2000.0);
+        let wcs = make_linear_wcs(1.0, w, h);
+        // The same distortion, seen over 6 of the 9 cells.
+        let pts = grid_points(8, 6, 50.0, 1950.0, 50.0, 1300.0);
+        assert_eq!(coverage_cells(pts.iter().copied(), w, h).cells, 6);
+        let (cat, img) = synth(&wcs, &pts, strong);
+        let (a, b) = both(&wcs, &cat, &img, w, h, 10.0);
+        assert!(a.is_none(), "a large linear part over 6 cells is refused");
+        assert!(b.is_none(), "annealed: a large linear part over 6 cells is refused");
     }
 
     #[test]
