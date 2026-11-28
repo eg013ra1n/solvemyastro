@@ -151,7 +151,8 @@ fn linear_max(wcs: &WcsSolution) -> f64 {
 ///   repaired.
 ///
 /// A refusal returns `None`: there is no fallback to the stage-1 fit, the
-/// bootstrap of the same band.
+/// bootstrap of the same band. When stage 2 cannot run, the stage-1 fit is the
+/// final fit and is judged here too, by its own pairs.
 fn guard_final(
     fit: WcsSolution,
     stage: &'static str,
@@ -411,7 +412,16 @@ pub fn fit_sip(
             );
         }
     }
-    Some(stage1)
+    // Stage 2 could not run: the stage-1 fit is the final fit, judged by the
+    // pairs it was made from.
+    guard_final(
+        stage1,
+        "stage1-final",
+        pairs1.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)),
+        pairs1.len(),
+        width,
+        height,
+    )
 }
 
 // Phase 4/gated: Distortion abstraction + TPS
@@ -726,8 +736,16 @@ pub fn fit_sip_annealed(
             );
         }
     }
-    // Stage 2 failed: fall back to stage 1.
-    Some(stage1_wcs)
+    // Stage 2 could not run: the stage-1 fit is the final fit, judged by the
+    // pairs it was made from.
+    guard_final(
+        stage1_wcs,
+        "stage1-final",
+        pairs1.iter().map(|p| (p.0 + crpix_x, p.1 + crpix_y)),
+        pairs1.len(),
+        width,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -1085,6 +1103,28 @@ mod tests {
         let (a, b) = both(&wcs, &cat, &img, w, h, 2.0);
         assert!(a.is_none(), "a row band gets no SIP");
         assert!(b.is_none(), "annealed: a row band gets no SIP");
+    }
+
+    #[test]
+    fn a_band_stage_one_fit_that_stage_two_cannot_refine_is_refused() {
+        let (w, h) = (2000.0, 2000.0);
+        let wcs = make_linear_wcs(1.0, w, h);
+        // One column of 14 pairs, each detection off by 4 to 7 px (hypot) in a
+        // deterministic pattern: inside the generous stage-1 tolerance (8 px),
+        // outside the tight stage-2 one (3 px) once the fit has smoothed them,
+        // so stage 2 keeps fewer than 12 pairs and stage 1 is the final fit.
+        let pts = grid_points(2, 7, 0.45 * w, 0.55 * w, 100.0, 1900.0);
+        assert_eq!(pts.len(), 14);
+        let (cat, img) = synth(&wcs, &pts, |u, v| {
+            let k = ((u * 7.0 + v * 0.013).abs() as usize) % 8;
+            let sx = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let sy = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            let m = 3.0 + (k % 3) as f64;
+            (sx * m, sy * (8.0 - m))
+        });
+        let (a, b) = both(&wcs, &cat, &img, w, h, 2.0);
+        assert!(a.is_none(), "a band stage-1 fit with no stage 2 is refused");
+        assert!(b.is_none(), "annealed: a band stage-1 fit with no stage 2 is refused");
     }
 
     #[test]
