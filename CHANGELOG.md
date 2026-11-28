@@ -5,6 +5,19 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] — unreleased
+
+### Fixed
+
+- The final distortion (SIP) fit no longer bends a solution that rests on stars
+  in one band of the frame, and no longer lets the distortion polynomial repair
+  a wrong scale or offset. A pair set that fills only one row or one column of a
+  3x3 grid over the frame gets no SIP, and a fit whose linear terms exceed 0.01
+  is discarded; the linear WCS stands in both cases. What a user could have
+  seen: a solution right at the centre of the frame but tens to hundreds of
+  pixels off at its edge. Measured on a 440-frame library: no speed change, no
+  outcome changed, one frame that matched 157 stars now matches 401.
+
 ## [0.4.0] — 2026-11-27
 
 ### Verification
