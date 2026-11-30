@@ -158,3 +158,7 @@ while they leave part of the frame uncovered (the linear WCS stands).
 
 Released by tag from this repository; `rustafits` is a version dependency
 (`1.9.1`), so the crate builds on its own. See `CHANGELOG.md`.
+
+## License
+
+Apache-2.0. See `LICENSE`.
