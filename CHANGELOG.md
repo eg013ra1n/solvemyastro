@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A frame whose stars trail alike solves around its position. The solver drops detections more elongated than 0.8
+  before matching, and on such a frame that could be most of its stars. When the hinted search finds nothing, it now
+  runs once more on every detection. Measured on real frames with tiers 500 and 2000: five frames that did not solve
+  (up to 136 s to a failure) solve in 1 to 6 s; frames that solve in the first search are unchanged, bit for bit
+  and in time; a frame nothing can solve takes about 3 s longer. A frame of nothing but streaks is refused before the
+  search, as before.
+
 ### Changed
 
 - The `rustafits` dependency takes 1.9.1 up to, and not including, 3.0, so that an application on rustafits 2.0 builds

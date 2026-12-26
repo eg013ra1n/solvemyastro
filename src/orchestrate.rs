@@ -79,7 +79,7 @@ use crate::{
     nn::PointGrid,
     project::project_catalog,
     quad::{build_quads, fit_affine, group_size_for, match_quads_stats, Affine, Quad},
-    select::{select_fast_stars, select_fast_stars_with_raw},
+    select::{select_pool, select_pool_with_raw, Pool},
     wcs::WcsSolution,
     wcs_fit::affine_to_wcs,
     Caches, CatalogStar, LayeredCones, PixelCache, SolveConfig, SolveHints, SolveSolution, StarCache,
@@ -1187,7 +1187,7 @@ pub(crate) fn solve_with_stats(
     cancel: Option<&AtomicBool>,
     stats: &SolveStats,
 ) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, None, stats)
+    solve_inner(image, hints, caches, indexes, cfg, cancel, None, Pool::Round, stats)
 }
 
 /// Solve with the search confined to `scale_bounds = (lo, hi)` arcsec/px:
@@ -1205,12 +1205,13 @@ pub fn solve_bounded(
     cancel: Option<&AtomicBool>,
     scale_bounds: (f64, f64),
 ) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, Some(scale_bounds), &SolveStats::new())
+    solve_inner(image, hints, caches, indexes, cfg, cancel, Some(scale_bounds), Pool::Round, &SolveStats::new())
 }
 
 /// Internal entry: `scale_bounds = Some((lo_arcsec, hi_arcsec))` drives a
-/// bounded FOV ladder (B2); `None` uses the hint-derived/blind ladder. Every
-/// return that holds the solve's trace first hands it to `stats`.
+/// bounded FOV ladder (B2); `None` uses the hint-derived/blind ladder. `pool`
+/// says which detections are matched. Every return that holds the solve's trace
+/// first hands it to `stats`.
 pub(crate) fn solve_inner(
     image: &Path,
     hints: &SolveHints,
@@ -1219,6 +1220,7 @@ pub(crate) fn solve_inner(
     cfg: &SolveConfig,
     cancel: Option<&AtomicBool>,
     scale_bounds: Option<(f64, f64)>,
+    pool: Pool,
     stats: &SolveStats,
 ) -> Result<SolveSolution> {
     // A representative cache for the incidental catalog-epoch read below; the
@@ -1300,14 +1302,14 @@ pub(crate) fn solve_inner(
 
     // 2. Select quad pool: SNR > 10, SNR-ranked descending, cap at 600.
     //
-    // Fast path: `select_fast_stars` — positions only, byte-identical to all
+    // Fast path: `select_pool` — positions only, byte-identical to all
     // prior solver behaviour.
     //
     // Precise path (refinement_accepted): also build the σ slice from
-    // `select_fast_stars_with_sigma`.  The two functions apply the SAME SNR gate
+    // `select_pool_with_raw`.  The two functions apply the SAME SNR gate
     // and ranking so the returned slices are always the same length / order.
     let t_select = Instant::now();
-    let image_pts = select_fast_stars(&result.stars, 600);
+    let image_pts = select_pool(&result.stars, 600, pool);
     let n = image_pts.len();
     tracing::debug!(
         stage = "select",
@@ -1345,7 +1347,7 @@ pub(crate) fn solve_inner(
         Option<Vec<(f64, f64)>>,
         Option<Vec<(f64, f64)>>,
     ) = if refinement_accepted {
-        let with_raw = select_fast_stars_with_raw(&result.stars, 600);
+        let with_raw = select_pool_with_raw(&result.stars, 600, pool);
         let sigmas: Vec<(f64, f64)> = with_raw
             .iter()
             .map(|&(_, _, _, _, sx, sy)| (sx, sy))

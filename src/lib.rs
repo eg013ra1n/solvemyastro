@@ -435,7 +435,7 @@ pub fn solve_traced(
 }
 
 /// The steps of [`solve_with_index`], counting every hypothesis once into
-/// `stats` (one count for steps A, B1, B2 and C).
+/// `stats` (one count for both searches of step A and steps B1, B2 and C).
 fn solve_with_index_stats(
     image: &Path,
     hints: &SolveHints,
@@ -455,6 +455,22 @@ fn solve_with_index_stats(
     let cancelled = || cancel
         .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         .unwrap_or(false);
+
+    // Step A once more, on every detection: a frame's own trail is common to
+    // its stars and moves none against the others, so its elongated stars match
+    // the catalog as round ones do, and the shape cut may have dropped most of
+    // them. Around a position only, and only after a search that found nothing:
+    // a frame refused before the search (its detections are streaks) stays
+    // refused. Before the steps below, which take tens of seconds and more.
+    let searched = result.as_ref().err().is_some_and(|e| e.is::<SolveFailure>());
+    if searched && hints.ra.is_some() && hints.dec.is_some() && !cancelled() {
+        tracing::warn!("hinted solve failed — retrying on every detection, the elongated ones among them");
+        if let Ok(sol) = orchestrate::solve_inner(
+            image, hints, caches, indexes, cfg, cancel, None, select::Pool::All, stats,
+        ) {
+            return Ok(sol);
+        }
+    }
 
     // Scale-recovery fallback (B1 harvest, then B2 bounded sweep) — position
     // kept. Only fires after step A failed, so correctly-hinted frames pay
@@ -497,7 +513,7 @@ fn solve_with_index_stats(
                     ..*hints
                 };
                 if let Ok(sol) =
-                    orchestrate::solve_inner(image, &sweep_hints, caches, indexes, cfg, cancel, Some((lo, hi)), stats)
+                    orchestrate::solve_inner(image, &sweep_hints, caches, indexes, cfg, cancel, Some((lo, hi)), select::Pool::Round, stats)
                 {
                     return Ok(sol);
                 }
