@@ -5,6 +5,17 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The `rustafits` dependency takes 1.9.1 up to, and not including, 3.0, so that an application on rustafits 2.0 builds
+  one copy of it. The star detection this crate uses is the same in 1.10 and 2.0, bit for bit, so no solution changes.
+
+### Added
+
+- The `LICENSE` file (Apache-2.0), which the manifest already named.
+
 ## [0.4.1] — 2026-11-28
 
 ### Fixed

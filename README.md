@@ -157,7 +157,7 @@ or one column of a 3x3 grid over the frame, or when its linear terms exceed 0.01
 while they leave part of the frame uncovered (the linear WCS stands).
 
 Released by tag from this repository; `rustafits` is a version dependency
-(`1.9.1`), so the crate builds on its own. See `CHANGELOG.md`.
+(`>=1.9.1, <3`), so the crate builds on its own. See `CHANGELOG.md`.
 
 ## License
 
