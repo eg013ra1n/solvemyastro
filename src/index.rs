@@ -1,4 +1,4 @@
-//! Precomputed quad index — the blind-search path.
+//! Precomputed quad index: what makes blind solves fast.
 //!
 //! The spiral search builds catalog quads on the fly for every sky cell and
 //! FOV rung, so a blind solve costs ~1/FOV² cells. This index holds the
@@ -30,9 +30,9 @@
 //! |------|--------|
 //! | header (64 B) | magic `SMAQIDX1`, `u32` version, `u32` n_bands, 8 B 0, `f64` catalog epoch |
 //! | band table | per band 64 B: `u32` depth `d`, `u32` cell depth `u = d+1`, `f64` ab_lo, `f64` ab_hi (rad), `u64` n_quads, `u64` records / cell directory / stars offsets, `u64` n_stars |
-//! | records (16 B) | `n_quads` × (4 `u16` code ([`CODE_MIN`] + q·[`CODE_STEP`]), `u32` home cell, 4 `u8` star refs A, B, C, D), kd-tree order |
+//! | records (16 B) | `n_quads` × (4 `u16` code (−0.25 + q·1.5/65535), `u32` home cell, 4 `u8` star refs A, B, C, D), kd-tree order |
 //! | cell directory | `n_cells(u) + 1` × `u32`: cell `c`'s stars are `dir[c]..dir[c+1]` |
-//! | stars (4 B) | 2 `i16` offsets (ξ, η) from the cell centre in [`star_unit`] steps — only stars some quad uses |
+//! | stars (4 B) | 2 `i16` offsets (ξ, η) from the cell centre, in steps fixed by the cell depth — only stars some quad uses |
 //!
 //! A star reference counts through the stars of the home cell and its
 //! neighbours, in ascending cell order.
@@ -50,7 +50,7 @@ use crate::wcs::{tan, WcsSolution};
 
 const MAGIC: &[u8; 8] = b"SMAQIDX1";
 /// `quads.smaq` format version; [`QuadIndex::open`] refuses any other. A
-/// published manifest names it so an app can skip packs it cannot open.
+/// published manifest names it, so a program can skip packs it cannot open.
 pub const FORMAT_VERSION: u32 = 3;
 const HEADER_SIZE: usize = 64;
 const BAND_ENTRY_SIZE: usize = 64;
@@ -177,7 +177,7 @@ pub struct BuildParams {
     /// Coarsest band depth (largest quads). Depth 2 ≈ 10–21° AB.
     pub min_depth: u8,
     /// Finest band depth (smallest quads). Depth 7 ≈ 0.32–0.65° AB, which
-    /// serves fields down to ~1.1°.
+    /// serves fields down to about 1.3° ([`QuadIndex::min_fov_deg`]).
     pub max_depth: u8,
     /// Brightest stars kept per depth `d+1` cell (at most 28: a quad's star
     /// is a one-byte reference into 9 cells' lists).
@@ -197,9 +197,9 @@ impl Default for BuildParams {
 /// packs were built with; a pack built any other way is not one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    /// Depths 2-7 over the 500 stars/deg2 tier: fields from about 1.1 degrees up.
+    /// Depths 2-7 over the 500 stars/deg2 tier: fields from about 1.3 degrees up.
     Base,
-    /// Depth 8 only, over the 500 and 2000 tiers: narrower fields.
+    /// Depth 8 only, over the 500 and 2000 tiers: fields from about 0.65 degrees.
     Narrow,
 }
 
@@ -545,8 +545,9 @@ fn write_index(path: &Path, epoch: f64, bands: &[BuiltBand]) -> Result<()> {
 pub struct Band {
     /// HEALPix depth the band is named after.
     pub depth: u8,
-    /// AB range, radians.
+    /// Shortest AB in the band, radians.
     pub ab_lo: f64,
+    /// Longest AB in the band, radians.
     pub ab_hi: f64,
     /// Depth of the cells its stars are stored by.
     u: u8,
@@ -721,8 +722,9 @@ impl QuadIndex {
 /// Search parameters for [`search`].
 #[derive(Clone, Copy, Debug)]
 pub struct SearchParams {
-    /// Plausible pixel scale range, arcsec/px.
+    /// Finest plausible pixel scale, arcsec/px.
     pub scale_lo: f64,
+    /// Coarsest plausible pixel scale, arcsec/px.
     pub scale_hi: f64,
     /// Brightest image stars to build quads from.
     pub max_stars: usize,
@@ -764,6 +766,7 @@ fn tolerance(depth: u8) -> f64 {
 /// A WCS hypothesis from one index match.
 #[derive(Clone, Debug)]
 pub struct Hypothesis {
+    /// The linear WCS the match gives.
     pub wcs: WcsSolution,
     /// Image star whose addition produced the matching quad.
     pub star_n: usize,

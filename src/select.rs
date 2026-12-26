@@ -2,8 +2,8 @@
 //!
 //! # Algorithm
 //!
-//! 1. Discard detections elongated past [`MAX_ECCENTRICITY`] ([`Pool::Round`];
-//!    the hinted retry on every detection, [`Pool::All`], keeps them).
+//! 1. Discard detections elongated past [`MAX_ECCENTRICITY`] (the solver's retry
+//!    on every detection keeps them).
 //! 2. Discard detections whose `snr ≤ SNR_THRESHOLD` (= 10.0).
 //! 3. Rank survivors by SNR descending (brightest first).
 //! 4. Cap at the pool-size ceiling (default 600).
@@ -22,14 +22,14 @@ const SNR_THRESHOLD: f32 = 10.0;
 /// of a line rather than a catalogue position, so quads built on such points
 /// match nothing real — and the solver, unable to match them at the true
 /// scale, walks its autoFOV ladder until something "fits" at a wildly wrong
-/// one. Measured on wind-shaken frames (2026-09-05): 98–99 % of their
+/// one. Measured on wind-shaken frames: 98–99 % of their
 /// detections exceed 0.8, against 8–10 % on healthy frames and on trailed
 /// frames that still solve correctly, so the cut empties the pool exactly on
 /// the frames that have nothing to offer and barely touches the rest.
 ///
 /// A frame between the two, its stars trailed alike, loses many good stars
 /// here. When the hinted search finds nothing on what is left, it runs once
-/// more on every detection ([`Pool::All`]).
+/// more on every detection.
 ///
 /// Read from `FastStar::eccentricity`, which the detector measures from
 /// second moments for EVERY detection. The per-axis σ of the PSF fit cannot
@@ -124,13 +124,8 @@ pub const DEFAULT_MAX: usize = 600;
 /// Convenience wrapper for `astroimage::FastStar`.
 ///
 /// Call this when you have a `&[astroimage::FastStar]` — it wires the
-/// accessor for you.  The `astroimage` dep is always present (rustafits path
-/// dep), so no feature gate is needed.
-///
-/// ```ignore
-/// use solvemyastro::select::select_fast_stars;
-/// let pool = select_fast_stars(&result.stars, solvemyastro::select::DEFAULT_MAX);
-/// ```
+/// accessor for you, and drops detections elongated past [`MAX_ECCENTRICITY`]
+/// first. (`astroimage` is the library name of the `rustafits` package.)
 pub fn select_fast_stars(
     stars: &[astroimage::FastStar],
     max: usize,
@@ -191,7 +186,7 @@ pub fn select_fast_stars_with_sigma(
 /// Select the quad-building star pool, returning refined positions, pass-1
 /// positions, and per-star centroid σ in the same SNR-ranked order.
 ///
-/// Used by the Phase-4 compare-and-keep-better guard in the precise profile.
+/// Used by the precise profile, which solves on both and keeps the better.
 /// The returned tuple is `(refined_x, refined_y, raw_x, raw_y, σx, σy)`.
 ///
 /// `raw_x`/`raw_y` mirror `FastStar::raw_x`/`raw_y` — the pass-1

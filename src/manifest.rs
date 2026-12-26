@@ -1,5 +1,6 @@
-//! Shared `manifest.json` model for the density-tier catalog (written by
-//! the catalog builder, read by the app's download path).
+//! The two manifests of a publish folder: `manifest.json` for the density tiers
+//! and `index_manifest.json` for the quad-index packs. `solvemyastro package`
+//! writes them; a program that downloads catalogs reads them.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,20 +9,32 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// The quad-index pack manifest's file name.
 pub const INDEX_MANIFEST_FILE: &str = "index_manifest.json";
 
+/// One density tier in `manifest.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManifestTier {
+    /// Stars per square degree, the tiers before this one included.
     pub density: u32,
+    /// File name of the zip.
     pub zip: String,
+    /// File name of the zip's SHA-256 sidecar.
     pub sha256: String,
+    /// Folder the zip holds `stars.smac` in.
     pub dir: String,
+    /// Size of the zip.
     pub size_bytes: u64,
+    /// Narrowest field, degrees, the tier is meant for: a guide for what to
+    /// download, not a limit the solver applies.
     pub min_fov_deg: f64,
 }
 
+/// `manifest.json`: the published density tiers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
+    /// Version of the manifest's own layout: 1.
     pub version: u32,
+    /// Julian year of the catalog positions.
     pub catalog_epoch: f64,
+    /// The tiers, sparse to dense.
     pub tiers: Vec<ManifestTier>,
 }
 
@@ -35,26 +48,31 @@ impl Manifest {
 /// One quad-index pack in `index_manifest.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexManifestPack {
-    /// Short pack name (`base`, `narrow`), the id the download command takes.
+    /// Short pack name (`base`, `narrow`), also its folder.
     pub name: String,
+    /// File name of the zip.
     pub zip: String,
+    /// File name of the zip's SHA-256 sidecar.
     pub sha256: String,
-    /// Directory the zip holds `quads.smaq` in, and the local install dir name.
+    /// Folder the zip holds `quads.smaq` in.
     pub dir: String,
+    /// Size of the zip.
     pub size_bytes: u64,
-    /// `QuadIndex::min_fov_deg()` of the pack.
+    /// [`QuadIndex::min_fov_deg`](crate::QuadIndex::min_fov_deg) of the pack.
     pub min_fov_deg: f64,
 }
 
-/// `index_manifest.json`: the published quad-index packs (written by
-/// the index publisher, read by the app's download path).
+/// `index_manifest.json`: the published quad-index packs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexManifest {
+    /// Version of the manifest's own layout: 1.
     pub version: u32,
-    /// `solvemyastro::index::FORMAT_VERSION` the packs were built with; the
-    /// app skips packs it cannot open.
+    /// [`FORMAT_VERSION`](crate::index::FORMAT_VERSION) the packs were built
+    /// with. A crate with another one cannot open them.
     pub format: u32,
+    /// Julian year of the catalog positions.
     pub catalog_epoch: f64,
+    /// The packs.
     pub packs: Vec<IndexManifestPack>,
 }
 

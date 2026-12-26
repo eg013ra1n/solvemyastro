@@ -1,4 +1,4 @@
-//! Frame-to-frame registration for stacking-preparation.
+//! Frame-to-frame registration: aligns one frame to another before stacking.
 //!
 //! Aligns a "sub" frame to a "reference" frame by matching their detected
 //! star positions directly — no catalog, no external prior. Relative
@@ -20,12 +20,8 @@
 //!    WCS for the sub frame such that `sub_wcs.pixel_to_sky(p)` equals
 //!    `reference_wcs.pixel_to_sky(transform(p))` for any sub pixel `p`.
 //!
-//! # Phase 2 hook
-//!
-//! `Registration::residual_pairs` carries `(transform(sub), ref)` per inlier.
-//! The post-affine residual field encodes differential distortion between the
-//! two frames and will be used to fit a relative SIP delta in Phase 2. Nothing
-//! is needed here beyond populating that field.
+//! The transform is affine: distortion that differs between the two frames is not
+//! modelled. It shows in [`Registration::residual_pairs`].
 
 use anyhow::{bail, Context};
 use nalgebra::{DMatrix, DVector};
@@ -52,16 +48,14 @@ pub struct Registration {
     /// The sub frame's absolute WCS, derived as `reference_wcs ∘ transform`.
     ///
     /// Guarantees `refined_wcs.pixel_to_sky(p) ≈ reference_wcs.pixel_to_sky(transform(p))`
-    /// for any sub pixel `p`. SIP coefficients are `None`; Phase 2 will fit a
-    /// relative distortion delta and populate them.
+    /// for any sub pixel `p`. SIP coefficients are always `None`, those of the
+    /// reference included, so the equality holds as far as the reference's
+    /// linear part goes.
     pub refined_wcs: WcsSolution,
 
     /// Inlier star pairs in **reference pixel space**: each element is
     /// `(predicted, actual)` where `predicted = transform(sub_detection)` and
     /// `actual = matched_ref_detection`.
-    ///
-    /// // Phase 2: fit a relative SIP delta over this residual field to capture
-    /// // differential distortion between the sub and the reference frame.
     pub residual_pairs: Vec<((f64, f64), (f64, f64))>,
 
     /// Number of inlier star pairs used for the final affine refit.
@@ -173,7 +167,7 @@ pub(crate) fn inlier_tol_px_for(wcs: &WcsSolution, config: &SolveConfig) -> f64 
 /// * `cfg` — solver configuration; [`SolveConfig::quad_tolerance`] is reused
 ///   for the quad-ratio match tolerance.
 ///
-/// Uses the legacy fixed [`INLIER_TOL_PX`] star-level inlier tolerance.
+/// The star-level inlier tolerance is a fixed 4 px.
 /// See [`register_with_config`] for an arcsecond-scaled alternative.
 ///
 /// # Errors
@@ -199,11 +193,10 @@ pub fn register(
 }
 
 /// Same as [`register`], but derives the star-level inlier pixel tolerance
-/// from `config.register_inlier_tol_arcsec` (see [`inlier_tol_px_for`])
-/// instead of the legacy fixed [`INLIER_TOL_PX`].
+/// from [`SolveConfig::register_inlier_tol_arcsec`] and the reference's pixel
+/// scale, clamped to 1 to 12 px, instead of the fixed 4 px.
 ///
-/// `config.register_inlier_tol_arcsec == None` reproduces [`register`]
-/// exactly (same tolerance, same code path).
+/// With `None` there it is the same as [`register`].
 ///
 /// # Errors
 ///

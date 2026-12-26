@@ -3,25 +3,24 @@
 //!
 //! The gate never looks at pixels or the solver's internals: a caller builds
 //! [`GateMetrics`] from a solve result and asks [`Gate::refusal`] (the named
-//! check that fails, in a fixed order) or [`Gate::accepts`]. The chance test
+//! check that fails, in a fixed order) or [`Gate::accepts`]. The solver does not
+//! call the gate; the `solvemyastro solve` command does. The chance test
 //! is the solver's own: [`GateMetrics::log10_odds`] is the Bayes factor of
 //! the final WCS over the image stars ([`crate::SolveSolution::log10_odds`])
 //! and the gate holds it to [`crate::verify::ACCEPT_LOG10_ODDS`]; the solver
 //! already refused anything below its own bar, so the gate re-reads the odds
-//! as a check of what an embedding app stored or what `--no-gate` printed.
+//! as a check of what an application stored.
 //! The RMS ceiling, the matched-star floor and the scale checks are backstops.
 //!
-//! A change to a threshold here (the solver's base bar
-//! [`crate::verify::ACCEPT_LOG10_ODDS`] among them), or to the verification
-//! magnitude limit (`orchestrate::VERIFY_MAG_LIMIT`), changes the verdicts an
-//! embedding app has cached: it must bump its solve-recipe version
-//! (Athenaeum's `config::SOLVE_RECIPE_VERSION`).
+//! An application that stores verdicts should store the crate's version with
+//! them: a release that moves a threshold can change them, and its changelog
+//! says so.
 
 use std::fmt;
 
 use crate::verify::ACCEPT_LOG10_ODDS;
 
-/// The gate's thresholds. `Default` is Athenaeum's own defaults.
+/// The gate's thresholds. `Default` is what the `solvemyastro` command uses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gate {
     /// Base verification tolerance, arcseconds; [`gate_tol_px`] turns it into
@@ -73,20 +72,50 @@ pub struct GateMetrics {
 }
 
 /// The check that refused a solution, with the numbers it judged. `Display`
-/// is the one wording of each refusal: the CLI prints `rejected: {r}` and an
-/// embedding app can show the same text.
+/// is the one wording of each refusal: the command prints `rejected: {r}`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GateRefusal {
     /// The residual RMS is above the ceiling.
-    LooseFit { rms_px: f64, limit_px: f64 },
+    LooseFit {
+        /// The solve's RMS, pixels.
+        rms_px: f64,
+        /// The ceiling, pixels.
+        limit_px: f64,
+    },
     /// Fewer stars matched than the floor.
-    TooFewMatched { matched: usize, needed: usize },
+    TooFewMatched {
+        /// Stars matched.
+        matched: usize,
+        /// The floor.
+        needed: usize,
+    },
     /// The odds are below the solver's bar, or not a number.
-    NotConfident { log10_odds: f64, needed: f64, matched: usize },
+    NotConfident {
+        /// The solve's `log10` odds.
+        log10_odds: f64,
+        /// The bar.
+        needed: f64,
+        /// Stars matched.
+        matched: usize,
+    },
     /// The solved scale is outside the plausible range.
-    ImplausibleScale { scale_arcsec: f64, min: f64, max: f64 },
+    ImplausibleScale {
+        /// The solved scale, arcsec/px.
+        scale_arcsec: f64,
+        /// The lowest plausible scale.
+        min: f64,
+        /// The highest plausible scale.
+        max: f64,
+    },
     /// The solved scale is too far from the header's.
-    OffHeaderScale { scale_arcsec: f64, header_scale_arcsec: f64, factor: f64 },
+    OffHeaderScale {
+        /// The solved scale, arcsec/px.
+        scale_arcsec: f64,
+        /// The scale the frame's optics imply, arcsec/px.
+        header_scale_arcsec: f64,
+        /// The largest factor allowed between the two.
+        factor: f64,
+    },
 }
 
 impl fmt::Display for GateRefusal {

@@ -2,7 +2,7 @@
 //!
 //! Each file is stream-gunzipped, the six columns that matter are projected out
 //! of the ~150-column row, the row filters apply, and the records go to the
-//! [`HealpixBinner`]. The output depends on neither the order of the files nor
+//! bins. The output depends on neither the order of the files nor
 //! the number of worker threads.
 
 use std::collections::HashMap;
@@ -51,22 +51,43 @@ impl Default for IngestOptions {
 #[derive(Clone, Debug)]
 pub enum IngestProgress {
     /// Once, after the files are listed.
-    Started { total_files: usize },
+    Started {
+        /// Files to read.
+        total_files: usize,
+    },
     /// One file matched its checksum.
-    Verified { name: String },
+    Verified {
+        /// The file's name.
+        name: String,
+    },
     /// One file fully read.
-    FileDone { name: String, completed: usize, total_files: usize, stars_kept: usize },
+    FileDone {
+        /// The file's name.
+        name: String,
+        /// Files read so far, this one included.
+        completed: usize,
+        /// Files to read.
+        total_files: usize,
+        /// Stars kept from this file.
+        stars_kept: usize,
+    },
     /// The scratch is being turned into bins.
     Finalizing,
     /// The bins and the coverage record are written.
-    Complete { total_stars: usize },
+    Complete {
+        /// Stars in the bins.
+        total_stars: usize,
+    },
 }
 
 /// What an ingest produced.
 #[derive(Clone, Debug)]
 pub struct IngestSummary {
+    /// Files read.
     pub files: usize,
+    /// Stars in the bins.
     pub stars: usize,
+    /// Which parts of the sky the files covered.
     pub coverage: Coverage,
 }
 

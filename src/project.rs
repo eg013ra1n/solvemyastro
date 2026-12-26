@@ -11,10 +11,9 @@
 //! `build_quads` on projected catalog arcsec yield quads from the same family
 //! — the `match_quads` ratio test is then exactly satisfiable.
 //!
-//! This is the root-cause fix for a class of bugs in legacy catalog
-//! indexes that built quads with great-circle distances (a *different*
-//! metric from image Euclidean), which diverges O(θ²) for wide fields and
-//! pushes the correct quad outside the hash bin.
+//! Quads built with great-circle distances would not do: they differ from the
+//! image's plane distances by O(θ²), enough to lose the right quad on a wide
+//! field.
 //!
 //! Implementation: `wcs::tan::sky_to_tangent` → convert to arcsec, then
 //! feed the projected positions into `quad::build_quads` with the same
@@ -37,7 +36,7 @@ const MAX_SEP_DEG: f64 = 89.0;
 /// `(ξ_deg, η_deg) = sky_to_tangent(ra, dec, ra0, dec0)`,
 /// then converted to arcsec: `(ξ_deg · 3600, η_deg · 3600)`.
 ///
-/// Stars more than [`MAX_SEP_DEG`] from the tangent point are dropped to
+/// Stars too far from the tangent point to project are dropped to
 /// keep the projection numerically stable; valid catalog cones are far
 /// smaller, so this is a purely defensive guard and never panics.
 ///

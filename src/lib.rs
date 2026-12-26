@@ -1,12 +1,76 @@
-//! solvemyastro — standalone astrometric plate solver.
+//! Astrometric plate solver: finds where on the sky an astronomical image points
+//! and returns a WCS (pixel to sky, and back) with optional SIP distortion.
 //!
-//! Produces **precise WCS including SIP distortion**, suitable for later
-//! frame-to-frame registration. Pure in-process; depends only on
-//! `rustafits` (`astroimage`) for FITS/XISF decode + raw star detection.
+//! The solver runs in-process: no external program, no network. It reads FITS and
+//! XISF files through [`rustafits`](https://docs.rs/rustafits) and matches the
+//! stars against a star catalog on disk, made from Gaia DR3. Ready catalogs can
+//! be downloaded, or built with this crate; the
+//! [README](https://github.com/eg013ra1n/solvemyastro#readme) covers both.
 //!
-//! Phase 0 = API surface only. Solve/cache/registration bodies land in
-//! later phases (see the plan); their public *shapes* are fixed here so
-//! the integration and registration seams don't move.
+//! # Solving a frame
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use solvemyastro::layout::discover_layers;
+//! use solvemyastro::{solve, Caches, SolveConfig, SolveHints, StarCache};
+//!
+//! fn main() -> anyhow::Result<()> {
+//!     // The folder that holds `tier_500`, `tier_2000`, ...; opening maps the files.
+//!     let tiers = discover_layers(Path::new("catalog"))
+//!         .iter()
+//!         .map(|dir| StarCache::open(dir))
+//!         .collect::<anyhow::Result<Vec<_>>>()?;
+//!     let layers: Vec<&StarCache> = tiers.iter().collect();
+//!
+//!     let hints = SolveHints {
+//!         ra: Some(83.82),
+//!         dec: Some(-5.39),
+//!         pixel_scale_arcsec: Some(1.9),
+//!         ..SolveHints::default()
+//!     };
+//!     let solution = solve(
+//!         Path::new("frame.fits"),
+//!         &hints,
+//!         &Caches::layered(&layers),
+//!         &SolveConfig::default(),
+//!         None,
+//!     )?;
+//!
+//!     let (ra, dec) = solution.wcs.pixel_to_sky(0.0, 0.0);
+//!     println!("first pixel: {ra:.5} {dec:+.5}, {:.3} arcsec/px", solution.pixel_scale_arcsec);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Where to look
+//!
+//! - [`solve`] and [`solve_with_index`] solve a file. [`SolveHints`] says what is
+//!   known about the frame, [`SolveConfig`] tunes the solver, [`SolveSolution`]
+//!   is the answer.
+//! - A search that ran and found nothing returns an error that downcasts to
+//!   [`SolveFailure`], with the reason as a [`FailureClass`].
+//! - [`accept`] is a set of last checks on a solution, the ones the command
+//!   line runs.
+//! - [`StarCache`] is one star catalog, [`Caches`] the set a solve reads,
+//!   [`QuadIndex`] the optional index that makes blind solves fast.
+//! - [`register`](fn@register) aligns one frame to another from their star positions,
+//!   without a catalog.
+//!
+//! The other modules are the parts these are made of, public for tools that need
+//! one step on its own.
+//!
+//! # Features
+//!
+//! Neither is on by default.
+//!
+//! - `catalog`: builds star catalogs from Gaia files (the modules
+//!   `gaia`, `tiers` and `package`).
+//! - `cli`: the `solvemyastro` command; includes `catalog`.
+//!
+//! # Logging
+//!
+//! Events go through [`tracing`]; the library installs no subscriber.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
@@ -50,30 +114,27 @@ pub use wcs::{SipCoefficients, WcsSolution};
 
 /// Star caches passed to [`solve`]. Two modes:
 ///
-/// * [`Caches::Legacy`] — a `deep` catalog (G<19 Gaia, full depth — needed by
-///   the verify stage so the Bayesian log-odds gate has correct
-///   `NR = catalog stars in FOV`) plus an optional `bright` sub-catalog (hybrid
-///   floor + density top-up) used only for the per-cell quad-matching cone, with
-///   automatic fallback to the deep cache when a cone returns fewer than
-///   [`SolveConfig::bright_fallback_threshold`] stars. This is the pre-tier
-///   behaviour; construct with [`Caches::deep_only`] / [`Caches::tiered`].
-/// * [`Caches::Layered`] — an ordered stack of additive density-tier layers
-///   (disjoint magnitude bands, base → deepest). Quad matching uses the base
-///   layer with fallback to the full union; verify uses the full union.
-///   Construct with [`Caches::layered`].
+/// * [`Caches::Layered`]: an ordered stack of density tiers, each adding fainter
+///   stars to the ones before (`tier_500`, `tier_2000`, ...). This is what the
+///   published catalogs are. Quad matching reads the first layer, and all of
+///   them where it is too sparse; verification reads all of them. Construct
+///   with [`Caches::layered`].
+/// * [`Caches::Legacy`]: one `deep` catalog, plus an optional `bright`
+///   sub-catalog used only for quad matching. Where a bright cone holds fewer
+///   than [`SolveConfig::bright_fallback_threshold`] stars, the deep catalog is
+///   read instead. Construct with [`Caches::deep_only`] or [`Caches::tiered`].
 ///
-/// Both variants are byte-cheap (just references).
+/// Both hold references only, so a value is cheap to copy.
 #[derive(Clone, Copy)]
 pub enum Caches<'a> {
-    /// Legacy deep (+ optional bright) pair.
+    /// One deep catalog and an optional bright one.
     Legacy {
-        /// Deep catalog (Gaia G<19). Used for: verify-stage inlier counting,
-        /// quad matching when no `bright` is configured OR when the bright
-        /// cone is too sparse.
+        /// Deep catalog. Used for verification, and for quad matching when there
+        /// is no `bright` or its cone is too sparse.
         deep: &'a StarCache,
-        /// Optional bright sub-catalog (hybrid floor + density top-up).
-        /// When present, quad matching tries this first and falls back to
-        /// `deep` only when the bright cone has < threshold stars.
+        /// Optional bright sub-catalog (`solvemyastro build-bright-cache` makes
+        /// one). Quad matching tries it first and falls back to `deep` when its
+        /// cone holds too few stars.
         bright: Option<&'a StarCache>,
     },
     /// Additive density-tier stack (base → deepest, disjoint magnitude bands).
@@ -84,21 +145,21 @@ pub enum Caches<'a> {
 }
 
 impl<'a> Caches<'a> {
-    /// Single-cache mode — quad matching and verify both use `deep`.
-    /// Byte-identical to pre-bright-cache behaviour.
+    /// Single-catalog mode: quad matching and verification both read `deep`.
     pub fn deep_only(deep: &'a StarCache) -> Self {
         Self::Legacy { deep, bright: None }
     }
 
-    /// Legacy tiered mode — quad matching tries `bright` first, falls back to
-    /// `deep` on under-population. Verify always uses `deep`.
+    /// A deep and a bright catalog: quad matching tries `bright` first and falls
+    /// back to `deep` where it is too sparse. Verification always reads `deep`.
+    /// For the density tiers use [`Caches::layered`].
     pub fn tiered(deep: &'a StarCache, bright: &'a StarCache) -> Self {
         Self::Legacy { deep, bright: Some(bright) }
     }
 
-    /// Additive density-tier mode — `layers[0]` is the base, the union of all
-    /// layers is the full depth. A 1-element stack is byte-equivalent to
-    /// [`Caches::deep_only`].
+    /// Density-tier mode: `layers[0]` is the base, and all layers together are
+    /// the full depth. One layer solves exactly as [`Caches::deep_only`]. An
+    /// empty slice makes the solve return an error.
     pub fn layered(layers: &'a [&'a StarCache]) -> Self {
         Self::Layered { layers }
     }
@@ -117,81 +178,83 @@ pub struct CatalogStar {
 
 /// Centroid refinement mode for the detection stage.
 ///
-/// Controls whether PSF-refined centroids (Moffat LM fit via `rustafits`) are
-/// used for quad-building. The refined path produces sub-pixel centroids
-/// (~0.05 px at SNR≥20) at the cost of a per-star Moffat fit.
+/// Controls whether star positions come from a fitted star profile (a Moffat
+/// fit in `rustafits`) or from the detector's own centroids. The fit costs time
+/// per star and is meant for a more precise WCS.
 ///
-/// # Default
-///
-/// [`CentroidRefinement::Off`] — the fast pass-1 centroid path, byte-identical
-/// to the pre-Phase-1 behaviour. Refinement must be **explicitly opted in**.
+/// The default is [`CentroidRefinement::Off`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CentroidRefinement {
-    /// Pass-1 intensity-weighted centroids only. Default. Zero extra cost.
+    /// The detector's intensity-weighted centroids. No extra cost.
     #[default]
     Off,
     /// PSF refinement via Moffat LM fit (7-parameter, fixed β=3).
     ///
     /// After `detect_fast`, each star with SNR≥10 gets a Moffat fit on a
     /// stamp window. Per-star gates (non-physical parameters, centre shift
-    /// > 2 px) fall back to the pass-1 centroid. Global field gates (median
+    /// > 2 px) fall back to the detector's centroid. Global field gates (median
     /// FWHM < 1.5 px OR median SNR < 10) disable refinement for the whole
-    /// frame and revert to pass-1 positions.
+    /// frame and revert to the detector's centroids.
     Auto,
 }
 
-/// Optional priors from the image's metadata. All `None` ⇒ true blind.
+/// What is known about the frame before the solve. With every field `None` the
+/// solve is blind.
+///
+/// The solver does not read these from the file's header: the caller does. The
+/// position counts only when both `ra` and `dec` are given.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SolveHints {
     /// Approx field-centre RA, degrees.
     pub ra: Option<f64>,
     /// Approx field-centre Dec, degrees.
     pub dec: Option<f64>,
-    /// Approx field of view (long axis), degrees.
+    /// Approx field of view along the longer side, degrees. Ignored when
+    /// `pixel_scale_arcsec` is given.
     pub fov_deg: Option<f64>,
     /// Approx pixel scale, arcsec/px.
     pub pixel_scale_arcsec: Option<f64>,
-    /// Positional search radius around (ra,dec), degrees.
+    /// Search radius around (`ra`, `dec`), degrees. `None` means 10. Without a
+    /// position it does nothing.
     pub search_radius_deg: Option<f64>,
     /// Observation epoch (Julian year, e.g. 2024.04) used to propagate catalog
     /// proper motions from the catalog epoch (Gaia 2016.0) to when the frame
-    /// was shot. `None` ⇒ solver default (~2024.0). Pass the frame's DATE-OBS.
+    /// was shot. `None` means 2024.04. Pass the frame's DATE-OBS.
     pub epoch: Option<f64>,
 }
 
-/// Solver tuning.
+/// Solver tuning. The defaults are what the command line uses and what the
+/// crate's benchmarks run with.
 #[derive(Clone, Debug)]
 pub struct SolveConfig {
     /// Continuous quad-ratio tolerance for quad matching.
     pub quad_tolerance: f64,
-    /// Catalog read magnitude ceiling (covers the Gaia G<19 build).
+    /// Faintest catalog magnitude (Gaia G) the solver reads. Default 19.
     pub catalog_mag_limit: f32,
     /// Fit SIP distortion after the linear solve (precise WCS).
     pub fit_sip: bool,
     /// SIP polynomial order when `fit_sip` (2 or 3).
     pub sip_order: u8,
-    /// Phase 1 instrumentation — emit a per-stage timing breakdown at the
-    /// end of `solve()`. Default `false` (production runs stay quiet).
-    /// Set to `true` from `corpus_bench` and ad-hoc profiling to see where
-    /// wall-clock actually goes.
+    /// Log a per-stage timing breakdown at the end of a solve, for profiling.
+    /// Default `false`.
     pub print_timing: bool,
-    /// Use the Bayesian log-odds seed pre-filter ([1], §2.4: D. Lang, D. W. Hogg,
-    /// K. Mierle, M. Blanton, S. Roweis, AJ 139, 1782-1800 (2010), arXiv:0910.2233).
-    /// Default `true`. When `false`, falls back to the legacy 5%-of-FOV
-    /// inlier floor (kept for emergency revert; documented to over-reject
-    /// valid solves in dense fields). The decision on the final WCS
+    /// Use the Bayesian log-odds seed pre-filter (D. Lang, D. W. Hogg,
+    /// K. Mierle, M. Blanton, S. Roweis, AJ 139, 1782-1800 (2010),
+    /// arXiv:0910.2233, §2.4; the paper of [`crate::verify`]). Default `true`.
+    /// When `false`, an inlier floor of 5 % of the catalog stars in the field
+    /// takes its place, which refuses valid solves in dense fields. The decision on the final WCS
     /// ([`SolveConfig::accept_log10_odds`]) applies on both paths.
     pub use_bayesian_verify: bool,
     /// Bayesian log-odds threshold of the seed pre-filter (not of the
     /// decision). Default `log(1e6) ≈ 13.8`. See
     /// [`crate::verify::DEFAULT_LOG_ODDS_MIN`].
     pub log_odds_threshold: f64,
-    /// Distractor fraction `d` of [1], §2.4's mixture: the share of image stars
+    /// Distractor fraction `d` of the same mixture: the share of image stars
     /// with no catalog counterpart. Used by the seed pre-filter and the
     /// decision. Default `0.25`. See [`crate::verify::DEFAULT_DISTRACTOR_FRACTION`].
     pub distractor_fraction: f64,
     /// The decision's bar, `log10` of the Bayes factor of the final WCS over
-    /// the image stars (posterior odds 10^3 over a prior of 10^-6, [1] §2.4).
+    /// the image stars (posterior odds 10^3 over a prior of 10^-6).
     /// It rises by one decade per decade of hypotheses beyond 10^6 verified in
     /// the solve ([`crate::verify::required_log10_odds`]). Default
     /// [`verify::ACCEPT_LOG10_ODDS`] = 9.
@@ -213,40 +276,37 @@ pub struct SolveConfig {
     /// set to `usize::MAX` to always fall back (effectively disabling
     /// the bright path).
     pub bright_fallback_threshold: usize,
-    /// Enable the scale-recovery fallback ladder (B1 harvest + B2 bounded
-    /// sweep) on hinted-solve failure with a position prior. Default `true`.
-    /// Set `false` to restore the prior degrade-to-blind-position behaviour.
+    /// When a solve with a position hint fails, look for the right scale before
+    /// giving the position up: first at the scale of the failed search's best
+    /// candidate, then over a band around the scale hint
+    /// (`b2_scale_lo_factor` to `b2_scale_hi_factor`). Default `true`.
     pub scale_fallback_enabled: bool,
-    /// Minimum inliers in the failed attempt's best candidate before B1 trusts
-    /// its recovered scale. Default `2`. Safe to keep low: B1's retry must pass
-    /// full verification, so a wrong estimate only costs one extra pass.
+    /// Fewest inliers the failed search's best candidate needs for its scale to
+    /// be tried. Default `2`. Low is safe: the retry must pass full
+    /// verification, so a wrong estimate only costs one extra pass.
     pub b1_min_inliers: usize,
-    /// B2 bounded-sweep lower scale factor (× the hint). Default `0.125` (÷8) —
-    /// covers focal-length-as-aperture errors, which always make the true scale
+    /// Lower end of the scale band, as a factor of the scale hint. Default
+    /// `0.125`: covers focal-length-as-aperture errors, which always make the true scale
     /// finer than the hint.
     pub b2_scale_lo_factor: f64,
-    /// B2 bounded-sweep upper scale factor (× the hint). Default `2.0` (×2).
+    /// Upper end of the scale band, as a factor of the scale hint. Default `2.0`.
     pub b2_scale_hi_factor: f64,
     /// PSF centroid refinement mode for the detection stage.
     ///
-    /// Default [`CentroidRefinement::Off`] — the fast pass-1 path, byte-identical
-    /// to pre-Phase-1 behaviour. Set to [`CentroidRefinement::Auto`] for the
-    /// "precise" profile (Moffat-refined centroids fed into quad building).
+    /// Default [`CentroidRefinement::Off`]. Set to [`CentroidRefinement::Auto`]
+    /// for the precise profile (Moffat-fitted centroids).
     /// When [`CentroidRefinement::Auto`] is chosen but the global field gates
     /// reject refinement (undersampled FWHM < 1.5 px, or median SNR < 10),
-    /// the solver logs a warning and uses pass-1 positions instead.
+    /// the solver logs a warning and uses the detector's centroids instead.
     pub centroid_refinement: CentroidRefinement,
-    /// RNG seed for the PROSAC RANSAC robust-seed path (Phase 3).
-    ///
-    /// The PROSAC path only fires on weak seeds (seed_inliers < 30 OR
-    /// quad_match_pairs < 10); it is completely bypassed on easy frames.
-    /// Using a fixed seed makes the corpus gate deterministic across repeated
-    /// runs. Change this to explore different PROSAC sample paths.
+    /// Seed of the random generator behind the PROSAC step, which runs only on
+    /// weak candidates. A fixed seed makes repeated solves of one frame
+    /// identical.
     ///
     /// Default `0x5F3759DF_5F3759DF` (an arbitrary non-zero constant).
     pub ransac_seed: u64,
-    /// Registration inlier tolerance in arcseconds. `None` keeps the legacy
-    /// fixed 4 px tolerance. When set, the pixel tolerance is derived from the
+    /// Inlier tolerance of [`register_with_config`], arcseconds. `None` means a
+    /// fixed 4 px. When set, the pixel tolerance is derived from the
     /// reference WCS pixel scale and clamped to [1.0, 12.0] px.
     pub register_inlier_tol_arcsec: Option<f64>,
 }
@@ -276,29 +336,28 @@ impl Default for SolveConfig {
     }
 }
 
-/// The result of a successful solve. Superset of Athenaeum's
-/// `PlateSolveRecord` inputs so the adapter maps 1:1.
+/// The result of a successful solve.
 #[derive(Clone, Debug)]
 pub struct SolveSolution {
-    /// Linear (CD matrix + tangent point) WCS, with optional SIP distortion
-    /// polynomial. Use `wcs.pixel_to_sky` / `wcs.sky_to_pixel` to evaluate.
+    /// The WCS: CD matrix and tangent point, with SIP distortion when a fit was
+    /// kept. Its reference pixel `wcs.crpix` is the image centre. `wcs.crval`
+    /// is the sky there before distortion; with SIP the constant terms can
+    /// shift it by a few pixels, so take the exact centre from
+    /// `wcs.pixel_to_sky(wcs.crpix.0, wcs.crpix.1)`. Evaluate the WCS with [`WcsSolution::pixel_to_sky`] and
+    /// [`WcsSolution::sky_to_pixel`].
     pub wcs: WcsSolution,
-    /// Plate scale, arcsec per pixel. Derived from the CD matrix:
-    /// `sqrt(|det(CD)|) * 3600`. Constant across the field — the
+    /// Plate scale, arcsec per pixel: the geometric mean of the CD matrix's two
+    /// axes ([`WcsSolution::pixel_scale_arcsec`]). Constant across the field — the
     /// per-position scale variation due to SIP is not captured here.
     pub pixel_scale_arcsec: f64,
-    /// Position angle of catalog north (+Dec) relative to the image +Y axis,
-    /// degrees in `[0, 360)`. Positive = east-of-north (counter-clockwise on
-    /// a standard image where +X is right and +Y is up).
+    /// Field rotation, degrees in `[0, 360)`
+    /// ([`WcsSolution::field_rotation_deg`]).
     pub field_rotation_deg: f64,
     /// Stars matched within 1σ (`tol_px`) of a verification star on the final
-    /// (SIP) WCS: the decision's own stars plus the scanned stars, one assignment
-    /// per reference (0.4.0). 0.3.x counted this on the linear WCS, over every
-    /// verification star of the cone.
+    /// (SIP) WCS, one image star per catalog star.
     pub matched_stars: usize,
-    /// Total stars produced by `detect_fast` before SNR-gating / selection.
-    /// Useful as a denominator for `matched_stars` and for diagnosing low-SNR
-    /// fields.
+    /// Stars the detector listed, before the solver's own selection. The solver
+    /// asks for at most 600, so a rich field reads 600 here.
     pub total_detected: usize,
     /// RMS of inlier residuals in image pixels. If SIP was applied, this is
     /// the post-SIP RMS; otherwise it is the linear-fit RMS.
@@ -306,33 +365,32 @@ pub struct SolveSolution {
     /// Same as `rms_residual_px`, expressed in arcsec
     /// (`rms_residual_px * pixel_scale_arcsec`).
     pub rms_residual_arcsec: f64,
-    /// `matched_stars / reference_stars_in_frame` (0.4.0): the share of the
+    /// `matched_stars / reference_stars_in_frame`: the share of the
     /// decision's in-frame reference stars that were found. A description,
     /// not a quality bar: on a sparse list it is near 1 for any match, so
     /// nothing gates on it; [`SolveSolution::log10_odds`] is the measure of
-    /// confidence. 0.3.x divided the linear-WCS inlier count by the whole
-    /// verification cone's size.
+    /// confidence.
     pub inlier_ratio: f64,
     /// `log10` of the Bayes factor of the final WCS over the image stars (the
     /// decision's score, [`crate::verify::scan_log10_odds`]). At least
     /// [`SolveConfig::accept_log10_odds`] for every returned solution.
     pub log10_odds: f64,
-    /// `N_R`: the decision's reference stars that project into the frame on
-    /// the final WCS (the verification ladder's list, deepened over G ≤ 12,
-    /// 14, then the configured limit on a frame-centred cone until the frame
-    /// holds the density floor).
+    /// Catalog stars the decision compared the frame with: those that fall in
+    /// the frame on the final WCS, down to G 12, or deeper (G 14, then
+    /// [`SolveConfig::catalog_mag_limit`]) when the brighter ones are too few.
     pub reference_stars_in_frame: usize,
     /// Hypotheses verified so far in this solve, this one included, across
-    /// every pass and fallback step (the `H` of the decision's bar).
+    /// every pass and retry. More than 10^6 raise the decision's bar.
     pub hypotheses_verified: usize,
-    /// Identifier of the catalog used. Currently `"gaia_dr3"`. Reserved for
-    /// future support of alternative catalogs (lower-density fallback, etc.).
+    /// Identifier of the catalog. Always `"gaia_dr3"` today, whatever the
+    /// opened files were built from.
     pub catalog_used: String,
     /// Solver-implementation identifier (e.g. `"solvemyastro"`). Opaque
     /// string; do not parse — it is for human-facing diagnostic logging.
     pub algorithm: String,
-    /// Wall-clock time from `solve()` entry to return, milliseconds. Includes
-    /// rustafits detection, blind search, and any SIP fit.
+    /// Wall-clock time of the search that succeeded, milliseconds, reading the
+    /// file and detecting stars included. Earlier searches of the same call that
+    /// found nothing are not in it.
     pub solve_time_ms: u64,
     /// Median fitted PSF FWHM across PSF-refined stars (pixels).
     /// `Some(fwhm)` only when [`SolveConfig::centroid_refinement`] is
@@ -379,17 +437,43 @@ fn b2_bounds(hints: &SolveHints, cfg: &SolveConfig) -> Option<(f64, f64)> {
     Some((hint * cfg.b2_scale_lo_factor, hint * cfg.b2_scale_hi_factor))
 }
 
-/// Solve an image to a precise (SIP) WCS.
+/// Solve an image to a WCS with SIP distortion.
 ///
-/// `image` is a path to a FITS/XISF file (decoded + detected via rustafits
-/// internally). Implements the full blind orchestration: autoFOV ladder
-/// × square-spiral sky search × gnomonic-consistent quad matching ×
-/// second-solve × optional SIP distortion fit.
+/// `image` is the path of a FITS or XISF file. The solver detects its stars,
+/// makes groups of four (quads), looks for the same shapes among the catalog's
+/// stars over the sky and the scales the hints leave open, fits a WCS and
+/// checks it against the catalog. A solution is returned only when the odds
+/// that it is no chance alignment reach [`SolveConfig::accept_log10_odds`].
 ///
-/// `cancel`: optional cooperative cancellation flag. When set to `true` by
-/// the caller, the solver returns `Err("cancelled")` at the next check point
-/// (between FOV rungs, between rayon trials in a rung, before each candidate
-/// verify). Pass `None` if cancellation is not needed.
+/// # Retries
+///
+/// When a search around a position (`ra` and `dec` both given) finds nothing,
+/// these follow, each only if the one before failed:
+///
+/// 1. the same search on every detection, elongated ones included, for a frame
+///    whose stars trail alike;
+/// 2. the scale-recovery steps of [`SolveConfig::scale_fallback_enabled`];
+/// 3. a search of the whole sky with the scale hint kept.
+///
+/// The last step still trusts the scale hint: when both hints may be wrong, leave
+/// them out. The retries take from seconds to minutes; a caller that must not
+/// wait sets `cancel`.
+///
+/// # Cancelling
+///
+/// Set the flag `cancel` points to, from any thread: the solver stops at its
+/// next check, between groups of trials, and returns an error. Pass `None` when
+/// that is not needed.
+///
+/// # Errors
+///
+/// - The file cannot be read, or fewer than 4 usable stars were found.
+/// - The stars are streaks: of at least 100 detections, 90 % or more were too
+///   elongated or too faint to use.
+/// - The search found nothing: the error downcasts to [`SolveFailure`], which
+///   carries the reason and the best attempt.
+/// - The solve was cancelled. When that happens during a retry, the error is the
+///   one the first search ended with.
 pub fn solve(
     image: &Path,
     hints: &SolveHints,
@@ -403,8 +487,8 @@ pub fn solve(
 /// [`solve`] with quad indexes ([`QuadIndex`], e.g. a base pack and an
 /// optional narrow-field pack). When the hints leave the position or the
 /// scale open (blind, position-only, scale-only), the indexes are searched
-/// before the spiral: their cost does not grow with the sky area or scale
-/// range left to cover. Fully hinted frames solve exactly as with [`solve`].
+/// before the sky is scanned: their cost does not grow with the sky area or
+/// scale range left to cover. Fully hinted frames solve exactly as with [`solve`].
 pub fn solve_with_index(
     image: &Path,
     hints: &SolveHints,
@@ -418,8 +502,7 @@ pub fn solve_with_index(
 
 /// [`solve_with_index`] that also returns the verify trace of every candidate
 /// of every step, in the order they were verified; on a success the last one
-/// is the accepted candidate's. For the corpus recorder and the lab, not a
-/// stable API.
+/// is the accepted candidate's. For benchmarks; not a stable API.
 #[doc(hidden)]
 pub fn solve_traced(
     image: &Path,

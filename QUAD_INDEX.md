@@ -7,9 +7,13 @@ it, an image quad is looked up directly in a precomputed table of catalog
 quads. One match gives a full WCS hypothesis, and the search costs the same
 anywhere on the sky.
 
-Fully hinted frames (position **and** scale) never use the index. They keep
-the spiral search, which is near-instant around a good hint, so adding an
-index does not change their solutions.
+The two published packs can be downloaded ready-made; the
+[README](README.md#first-solve) says how. This page is for those who build packs,
+ship them with a program, or want to know when a solve uses them.
+
+A frame with both hints, position **and** scale, is searched around the hint
+without the index, which is near-instant when the hint is good. Only when that
+fails, and a retry drops one of the hints, does the index come in.
 
 ## Packs
 
@@ -18,28 +22,29 @@ a single file, `quads.smaq`. A solve can use several packs at once.
 
 | Pack | Depths | Fields served | Quads | File | Build time | Peak RAM |
 |------|--------|---------------|-------|------|------------|----------|
-| base | 2–7 | ~1.1° – ~54° | 8.4 M | 147 MB | 26 s | 1.5 GB |
-| narrow | 8 (4 quads/cell) | ~0.55° – ~1.1° | 12.6 M | 236 MB | 55 s | 4.8 GB |
+| base | 2–7 | from ~1.3° | 8.4 M | 147 MB | 24 s | 1.5 GB |
+| narrow | 8 (4 quads/cell) | from ~0.65° | 12.6 M | 236 MB | 37 s | 4.9 GB |
 
-Build times and memory were measured on a 4-core cloud VM.
+"Fields served" is `QuadIndex::min_fov_deg`, four times the shortest quad side in
+the pack. Somewhat narrower fields often solve too. Build times and memory were
+measured on a desktop computer, on 7 threads.
 
 - **Base** covers the common case: 35 mm lenses to ~1000 mm on APS-C.
 - **Narrow** extends blind solving to ~2000 mm on APS-C. It is optional:
-  frames this narrow usually come with mount coordinates, and those solve
-  without an index.
+  frames this narrow usually come with mount coordinates and a known scale, and
+  those solve without an index.
 
-Frames narrower than ~0.5° (e.g. 3000–4000 mm) are not covered by either
-pack. Blind they fail fast (see [Behaviour](#behaviour)); with a position hint
-they solve through the spiral.
+Frames narrower than ~0.5° (3000–4000 mm on APS-C) are not covered by either
+pack. Give them both hints; with one or none, some solve and most of the
+narrowest fail (see [What to expect](#what-to-expect)).
 
 ## Building
 
 ### Input
 
 The density-tier catalog: a directory containing `tier_500/` and
-`tier_2000/`, each holding a `stars.smac`. This is the same layout Athenaeum
-installs under `catalogs/smac_gaia/` and the one
-`scripts/fetch_bench_data.sh` downloads.
+`tier_2000/`, each holding a `stars.smac`, as the published tiers unpack and as
+`solvemyastro build-tiers` writes them.
 
 - `tier_500` is enough for the base pack.
 - The narrow pack also needs `tier_2000`.
@@ -47,14 +52,8 @@ installs under `catalogs/smac_gaia/` and the one
 
 ### Commands
 
-```
-solvemyastro build-index --tiers <catalog dir> --out <index dir>/base
-solvemyastro build-index --tiers <catalog dir> --out <index dir>/narrow \
-    --min-depth 8 --max-depth 8 --quads-per-cell 4
-```
-
-The published packs are rebuilt with `--preset`, which fixes both the layers and
-the parameters of what was published:
+`--preset` rebuilds the published packs. It fixes both the tiers and the
+parameters:
 
 ```
 solvemyastro build-index --tiers <catalog dir> --out <index dir>/base --preset base
@@ -65,8 +64,11 @@ solvemyastro build-index --tiers <catalog dir> --out <index dir>/narrow --preset
 per cell); `narrow` is `tier_500` + `tier_2000` at depth 8, 10 stars and 4 quads
 per cell. A preset names a tier the folder lacks and stops; it cannot be mixed
 with the four parameter flags. Without `--preset` the command builds from
-`tier_500` + `tier_2000` at the flags given, as before, so the examples above
-keep producing the same files.
+those of `tier_500` and `tier_2000` that are there, at the flags given:
+
+```
+solvemyastro build-index --tiers <catalog dir> --out <index dir>/mine --min-depth 5 --max-depth 8
+```
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -83,8 +85,9 @@ A band at depth `d` holds quads whose longest side (AB) is in
 depth. It serves fields of roughly 3–6× AB.
 
 Build output is **deterministic**: the same tiers and flags give a
-byte-identical `quads.smaq`. A published pack can therefore be verified by its
-SHA-256.
+byte-identical `quads.smaq`, so a rebuilt pack can be checked against the
+published one. Compare the `quads.smaq` files, not the zips: a zip also records
+when it was made.
 
 ### Format version
 
@@ -93,21 +96,11 @@ refuses any other version with an error ending in "rebuild it". Packs built by
 an older solvemyastro must be rebuilt, not converted. The layout is documented
 at the top of `src/index.rs`.
 
-## Distributing packs (suggested)
+## Distributing packs
 
-This mirrors how the catalog tiers are shipped. The Athenaeum side is not
-implemented yet.
-
-```
-catalogs/
-  smac_gaia/tier_500 … tier_8000/stars.smac
-  smac_index/
-    manifest.json
-    base/quads.smaq
-    narrow/quads.smaq
-```
-
-A manifest in the style of the tiers one:
+`solvemyastro package --index base=<dir> --index narrow=<dir> --out <publish>`
+writes one zip per pack, a `.sha256` file beside each, and `index_manifest.json`.
+The published one is at <https://artfrom.space/catalogs/index_manifest.json>:
 
 ```json
 {
@@ -116,19 +109,22 @@ A manifest in the style of the tiers one:
   "catalog_epoch": 2016.0,
   "packs": [
     { "name": "base",   "zip": "index_base.zip",   "sha256": "index_base.zip.sha256",
-      "dir": "base",   "size_bytes": 147079024, "min_fov_deg": 1.3 },
+      "dir": "base",   "size_bytes": 147079192, "min_fov_deg": 1.295603060517508 },
     { "name": "narrow", "zip": "index_narrow.zip", "sha256": "index_narrow.zip.sha256",
-      "dir": "narrow", "size_bytes": 235801384, "min_fov_deg": 0.65 }
+      "dir": "narrow", "size_bytes": 235801556, "min_fov_deg": 0.647801530258754 }
   ]
 }
 ```
 
-- **`format`** lets the app skip packs it cannot open.
-- **`min_fov_deg`** equals `QuadIndex::min_fov_deg()`, so the app can explain
+- **`format`** lets a program skip packs it cannot open. Compare it with
+  `solvemyastro::index::FORMAT_VERSION`.
+- **`min_fov_deg`** equals `QuadIndex::min_fov_deg()`, so a program can explain
   what each pack adds.
+- **`sha256`** names the checksum file, it is not the checksum.
+- `solvemyastro::manifest` has the types to read it with.
 - **Compression.** The file compresses only modestly: gzip takes base from
-  147 to 129 MB and narrow from 236 to 205 MB. Ship it zipped for the
-  checksum and resumable download, not for size.
+  147 to 129 MB and narrow from 236 to 205 MB. `package` therefore stores the file
+  in the zip uncompressed.
 
 ## Using it from the CLI
 
@@ -147,8 +143,8 @@ Hints are optional:
 | `--radius <deg>` | Search radius around the position hint. |
 | `--epoch <year>` | Observation epoch. |
 
-Example: a 3° M42 frame solved blind takes 11.2 s without `--index` and 1.6 s
-with both packs.
+Example: one 3° M42 frame solved blind takes 9.9 s without `--index` and 3.7 s
+with both packs, reading the file included.
 
 ## Using it from the library
 
@@ -219,7 +215,7 @@ let solution = solve_with_index(
 `SolveHints::fov_deg` counts as a scale hint. The position filter keeps
 centres within `search_radius_deg` plus one field width of the hint.
 
-The retries inside `solve_with_index` (the scale-recovery steps and the
+The retries inside `solve_with_index` (every detection, the scale-recovery steps and the
 position-cleared retry) apply the same rule, so a retry without a usable scale
 uses the index too.
 
@@ -243,7 +239,8 @@ uses the index too.
      distortion defeats 4-star hypotheses;
    - with a position hint only, the rungs finer than the packs reach.
 
-   A frame nothing can solve fails in ~20–30 s instead of minutes.
+   A frame nothing can solve blind then fails in 10 to 20 s instead of minutes.
+   With hints the retries add to that.
 
 Cancellation (`cancel` set to `true`) is checked each time the search moves
 on to the next image star and before each verification.
@@ -254,10 +251,14 @@ Measured blind, i.e. no hints, with both packs:
 
 | Set | Result |
 |-----|--------|
-| 37 real bench frames | All solved. Every solution matches the hinted solution (centre within 11″, scale within 0.3 %). 0.2–4.7 s each, 43 s total. Without the index, blind: 330 s total, up to 101 s per frame. |
-| Synthetic 50–2000 mm | All solved, 0.2–1.4 s each, 0 wrong. |
-| Synthetic 3000–4000 mm | Partly solved by the index; the rest fail in ~25 s. |
-| Synthetic 35 mm (38°, barrel distortion) | 3 of 4 solved, 2 of them imprecise. Wide-lens distortion is out of scope. |
+| 37 real frames of the benchmark | All solved, 0.2–3.6 s each. |
+| 33 synthetic frames, 50–2000 mm | All in the right field, one of them (50 mm) imprecise. 0.1–0.6 s each. |
+| 3 synthetic, 3000 mm (0.45°) | 2 solved, 1 failed after 17 s. |
+| 3 synthetic, 4000 mm (0.34°) | None solved, each failed after about 11 s. With position and scale all 3 solve. |
+| 3 synthetic, 35 mm (38°, barrel distortion) | 2 solved, 1 failed after 18 s. With position and scale all 3 solve. |
+
+No solution was wrong. Measured with 0.4.2 and the four tiers, on 7 threads of a
+desktop computer.
 
 ### Logging
 
@@ -266,9 +267,11 @@ Measured blind, i.e. no hints, with both packs:
 | `debug` | `quad-index search` | `hypotheses`, `rejected`, `queries_at_last_hypothesis`, `search_ms`, `verify_ms`, `solved` |
 | `debug` | `solve decision` | Per verified candidate: `log10_odds`, `reference_stars`, `reference_mag_limit`, `test_stars`, `peak_rank`, `scan_matched`, `hypotheses`, `required_log10_odds`. |
 | `info` | `solve succeeded` | Carries `path = "index"` when the index found the solution. |
-| `warn` | (fallback) | When the index found nothing and the spiral takes over. |
+| `warn` | `quad-index search found nothing — ...` | `index_min_fov_deg`, `spiral_rungs`: the spiral takes over. |
 
 ## Testing with an index
+
+In a clone of the [repository](https://github.com/eg013ra1n/solvemyastro):
 
 ```
 SOLVEMYASTRO_SYNTH_DIR=<synthetic frames> SOLVEMYASTRO_TIER_DIR=<catalog dir> \

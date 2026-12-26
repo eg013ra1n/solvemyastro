@@ -3,13 +3,26 @@ name = "solvemyastro"
 version = "0.4.1"
 edition = "2021"
 authors = ["Vilen Sharifov <vilen.sharifov@gmail.com>"]
-description = "Standalone astrometric plate solver — precise WCS with SIP distortion. Rust lib + CLI, with the catalog tools that turn Gaia files into star catalogs and quad indexes."
+description = "Astrometric plate solver for FITS and XISF images: blind or with hints, WCS with SIP distortion. Library and command, with the tools that build star catalogs from Gaia DR3."
 license = "Apache-2.0"
 repository = "https://github.com/eg013ra1n/solvemyastro"
+documentation = "https://docs.rs/solvemyastro"
 readme = "README.md"
 keywords = ["astronomy", "astrometry", "plate-solving", "wcs", "astrophotography"]
 categories = ["science", "command-line-utilities"]
-exclude = [".github/"]
+# Left in the repository: CI, the pinned toolchain, and the benchmarks that need gigabytes of downloaded data.
+exclude = [
+    ".github/",
+    ".gitignore",
+    "rust-toolchain.toml",
+    "scripts/",
+    "examples/count_pane4.rs",
+    "tests/catalog_truth.rs",
+    "tests/corpus_*",
+    "tests/fixtures/",
+    "tests/scale_fallback.rs",
+    "tests/synth_bench.rs",
+]
 rust-version = "1.96"
 
 [package.metadata.docs.rs]
@@ -44,14 +57,7 @@ catalog = ["dep:flate2", "dep:md-5", "dep:zip", "dep:sha2"]
 cli = ["catalog", "dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
-# FITS/XISF decode + raw star detection (ImageAnalyzer). solvemyastro adds
-# its own star *selection* (SNR gate + SNR-rank, capped pool) on top;
-# detection stays in rustafits (dual-use). Crate package = `rustafits`,
-# lib = `astroimage`.
-# Versions pinned to the workspace lock to avoid duplicate crate versions
-# (project rule). The `solvemyastro` command is clap-based and behind the
-# `cli` feature, so the library layer does not compile it.
-# By version so solvemyastro builds as a git dependency outside Athenaeum, which patches it back to its submodule.
+# FITS/XISF reading and star detection; the package is `rustafits`, its library `astroimage`. Star selection is here.
 rustafits = ">=1.9.1, <3"
 nalgebra = "0.35"
 rayon = "1.10"
@@ -59,18 +65,14 @@ anyhow = "1"
 memmap2 = "0.9"
 cdshealpix = "0.9"
 byteorder = "1"
-# PROSAC RANSAC deterministic RNG (Phase 3). Seeded from SolveConfig::ransac_seed
-# so the corpus gate produces identical results across repeated runs.
+# The PROSAC step's generator, seeded from SolveConfig::ransac_seed so that repeated solves are identical.
 rand = "0.10"
 rand_xoshiro = "0.8"
-# Structured-logging facade only (no subscriber here). solvemyastro is a
-# library — events flow through whatever subscriber the embedding process
-# installs (the athenaeum host subscriber when used as a workspace dep;
-# the `solvemyastro` command installs its own, from `tracing-subscriber`).
+# Events only: the library installs no subscriber, the command installs its own from `tracing-subscriber`.
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-# Optional layers, versions as in Athenaeum's lock (one version per shared crate).
+# For the `catalog` and `cli` features.
 flate2 = { version = "1.0", optional = true }
 md-5 = { version = "0.11", optional = true }
 zip = { version = "8", default-features = false, features = ["deflate", "time"], optional = true }

@@ -1,9 +1,13 @@
-//! Per-solve diagnostic trace.
+//! What a solve did, for finding out why a frame failed.
+//!
+//! [`SolveFailure`] is the error a failed search returns, with its
+//! [`FailureClass`] and [`BestAttempt`]. The `*Trace` types record the search
+//! step by step; they follow the solver's internals and change with them.
 //!
 //! Each `solve()` builds a `SolveTrace` recording the funnel:
 //! `detect → select → img_quads → for each rung { cone → cap → cat_quads → match → affine → verify }`.
-//! A `Display` impl prints a compact summary at solve end (always) plus a
-//! detailed post-mortem when the solve fails. Set `SOLVEMYASTRO_DEBUG=1` to
+//! Its `Display` form goes into the log at the end of a solve: a summary, and
+//! more detail when the solve failed. Set `SOLVEMYASTRO_DEBUG=1` to
 //! also dump every individual cell rather than just per-rung aggregates.
 
 use std::fmt;
@@ -17,7 +21,7 @@ pub fn debug_enabled() -> bool {
 
 /// Honour `SOLVEMYASTRO_DUMP_RESIDUALS=1` — emit a per-star residual vector
 /// field (catalog-predicted vs detected pixel positions) for each solved
-/// frame. A pre-flight diagnostic to decide whether the precision ceiling is
+/// frame. Tells whether the precision ceiling is
 /// **centroid-bound** (residuals scatter randomly) or **distortion-bound**
 /// (residuals show radial / quadrant structure across the image plane).
 pub fn dump_residuals_enabled() -> bool {
@@ -181,14 +185,14 @@ pub struct VerifyTrace {
     /// is rejected — a tight seed_rms with low inliers means the gate threw
     /// away a valid near-miss; a loose seed_rms means the matches were noise.
     pub seed_rms_px: f64,
-    /// Bayesian log-odds for the seed-stage inliers (the standard Bayesian verification formula).
+    /// Bayesian log-odds for the seed-stage inliers ([`crate::verify::log_odds`]).
     /// `f64::NEG_INFINITY` when the gate was not evaluated (e.g. legacy
     /// `use_bayesian_verify=false` path or pre-verify reject).
     pub log_odds: f64,
     pub final_inliers: usize,
     pub final_rms_px: f64,
-    /// Angular distance from this trial's seed center to a known-correct WCS
-    /// (e.g. an externally-verified solve from a comparison solver), in degrees.
+    /// Angular distance from this trial's seed center to a known-correct WCS,
+    /// in degrees.
     /// `None` if no known truth is registered for this frame. See
     /// [`known_truth_for`].
     pub dist_from_truth_deg: Option<f64>,
@@ -262,9 +266,8 @@ impl SearchPath {
 }
 
 /// A known-correct WCS for a specific frame, used to ground-truth-check the
-/// solver's intermediate trial seeds. Populated by `known_truth_for` from
-/// externally-verified solves (from another tool) so we can answer: "did
-/// solvemyastro briefly find the right WCS and then reject it?"
+/// solver's intermediate trial seeds: did the solver briefly find the right WCS
+/// and then reject it?
 #[derive(Debug, Clone, Copy)]
 pub struct KnownTruth {
     pub ra: f64,
@@ -276,8 +279,7 @@ pub struct KnownTruth {
 
 /// Lookup table of known-correct WCS keyed by frame-name substring. Frames
 /// not in this table return `None` and their VerifyTraces carry no truth
-/// comparison — only present for specific failing frames where an external
-/// solve has been captured.
+/// comparison. For the solver's own development.
 pub fn known_truth_for(frame_name: &str) -> Option<KnownTruth> {
     if frame_name.contains("_0023.fits") {
         // A comparison solver solved this frame in 0.1s. Captured 2026-05-24.
@@ -354,15 +356,17 @@ impl FailureClass {
     }
 }
 
-/// Structured failure returned by `solve()` so callers can render a precise
-/// reason instead of a generic string. Carries the heuristic [`FailureClass`]
+/// The error of a search that ran and found nothing. Carries the heuristic [`FailureClass`]
 /// and the best partial attempt seen during the search. `Display` yields the
 /// human `message`; callers can `downcast_ref::<SolveFailure>()` on the
 /// returned `anyhow::Error` to inspect `class` / `best_attempt`.
 #[derive(Debug, Clone)]
 pub struct SolveFailure {
+    /// Why the solve failed.
     pub class: FailureClass,
+    /// The best candidate seen, when there was one.
     pub best_attempt: Option<BestAttempt>,
+    /// The reason in words.
     pub message: String,
     /// Hypotheses verified in the whole solve, every pass and fallback step.
     pub hypotheses_verified: usize,

@@ -14,8 +14,8 @@
 //! - Match: accept a pair when
 //!   `|image.ratios[k] - catalog.ratios[k]| ≤ tol` for all 5 k (continuous
 //!   tolerance). Take the median of `catalog.longest / image.longest`
-//!   across matches; drop pairs whose scale ratio deviates more than
-//!   `tol * median` from the median (outlier reject on scale consistency).
+//!   across matches; drop pairs whose scale ratio deviates more than 20 %
+//!   from the median.
 //! - Affine: 6-parameter affine from quad centres via least-squares;
 //!   reject if the xy-scale-squared ratio falls outside `[0.9, 1.1]`.
 
@@ -36,16 +36,23 @@ pub struct Quad {
     pub center: (f64, f64),
 }
 
-/// 6-parameter affine transform: image center → catalog center.
+/// 6-parameter affine transform between two planes (image pixels to catalog
+/// plane in a solve, frame to frame in a registration).
 ///
 /// Maps `(x, y) → (a1·x + b1·y + c1, a2·x + b2·y + c2)`.
 #[derive(Clone, Debug)]
 pub struct Affine {
+    /// Factor of `x` in the first output.
     pub a1: f64,
+    /// Factor of `y` in the first output.
     pub b1: f64,
+    /// Offset of the first output.
     pub c1: f64,
+    /// Factor of `x` in the second output.
     pub a2: f64,
+    /// Factor of `y` in the second output.
     pub b2: f64,
+    /// Offset of the second output.
     pub c2: f64,
 }
 
@@ -554,7 +561,7 @@ pub fn match_quads(image: &[Quad], catalog: &[Quad], tol: f64) -> Vec<(usize, us
 /// Diagnostic variant of [`match_quads`]. Returns `(matches, raw_count)`
 /// where `raw_count` is the number of ratio-matched pairs BEFORE the
 /// median-scale-ratio outlier filter. The trace uses the gap between
-/// `raw_count` and `matches.len()` to spot pathological filter behaviour.
+/// `raw_count` and `matches.len()` to see how much the filter removed.
 pub fn match_quads_stats(
     image: &[Quad],
     catalog: &[Quad],

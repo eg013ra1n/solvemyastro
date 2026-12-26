@@ -1,4 +1,5 @@
-//! Star-catalog cache — solvemyastro's own on-disk star database.
+//! The star catalog on disk (`stars.smac`): the file every solve reads, and the
+//! functions that write it.
 //!
 //! # On-disk format (`stars.smac`)
 //!
@@ -87,9 +88,23 @@ pub struct StarRecord {
 /// Progress callback payload for [`build_cache`].
 #[derive(Clone, Copy, Debug)]
 pub enum BuildProgress {
-    Ingesting { records: usize },
-    Finalizing { shards_done: usize, shards_total: usize },
-    Complete { records: usize },
+    /// Records are being read.
+    Ingesting {
+        /// Records read so far.
+        records: usize,
+    },
+    /// The file is being written, cell by cell.
+    Finalizing {
+        /// Cells written.
+        shards_done: usize,
+        /// Cells in all.
+        shards_total: usize,
+    },
+    /// The file is written.
+    Complete {
+        /// Stars in it.
+        records: usize,
+    },
 }
 
 /// A read-only, memory-mapped star cache the solver queries per trial.
@@ -252,18 +267,13 @@ impl StarCache {
     /// per-pixel record decode + PM propagation across overlapping cones
     /// in the same solve.
     ///
-    /// Phase 2 of the speed re-engineering. The unchached `cone` was 69%
-    /// of parallel wall-clock on the corpus (~9 500 calls/frame, each
-    /// re-reading + re-PM-propagating the same ~120 HEALPix-6 pixels).
-    /// With a per-pixel cache, the first read of each pixel pays the
-    /// decode+propagate cost once, then every subsequent cone-call for
-    /// the same pixel is just the mag-limit filter + great-circle filter
-    /// over an in-memory Vec.
+    /// A solve asks for thousands of overlapping cones. With the cache, the
+    /// first read of a pixel pays for decoding and proper motion once; later
+    /// cones over that pixel only filter by magnitude and distance.
     ///
     /// **Caller invariant**: every call against a given `PixelCache`
     /// instance must use the same `epoch`. The cache asserts this.
-    /// `PixelCache` is single-solve-scoped — create a fresh one in
-    /// `solve()` and drop at end.
+    /// Make a fresh one for each solve.
     ///
     /// # Errors
     ///
@@ -614,15 +624,15 @@ impl<'a> LayeredCones<'a> {
 /// Build a star-catalog cache from a record stream into `out_dir`.
 ///
 /// The function is RAM-bounded: it streams records through per-pixel scratch
-/// files rather than collecting them all in memory. This accommodates the
-/// ~78 M-star Gaia catalog without OOM.
+/// files rather than collecting them all in memory, so the catalog may be
+/// larger than the memory.
 ///
-/// # Phases
+/// # Steps
 ///
-/// - **Phase A — Ingest**: for each record, compute its HEALPix pixel and
+/// - **Ingest**: for each record, compute its HEALPix pixel and
 ///   append the packed 28-byte record to `out_dir/.scratch/p_{pixel:06}.raw`.
 ///   Emits [`BuildProgress::Ingesting`] every ~1 M records.
-/// - **Phase B — Finalize**: creates `out_dir/stars.smac`, writes a
+/// - **Finalize**: creates `out_dir/stars.smac`, writes a
 ///   placeholder header+directory, then for each pixel reads its scratch
 ///   file, sorts by mag ascending, appends records, and records directory
 ///   entries. Emits [`BuildProgress::Finalizing`] periodically. Seeks back
@@ -962,12 +972,11 @@ fn read_legacy_file(path: &Path) -> Result<Vec<StarRecord>> {
     Ok(stars)
 }
 
-/// Import the legacy athenaeum HEALPix catalog format into a `Vec`.
+/// Read a folder of bins ([`crate::bins`]) into a `Vec`.
 ///
 /// Collects all `healpix_NNNNNN.bin` files from `dir` and returns the parsed
-/// records. Acceptable for small synthetic test directories; **not** suitable
-/// for the 78 M-star Gaia catalog (OOM). Use [`build_cache_from_legacy_dir`]
-/// for large catalogs.
+/// records. For small folders only: every star is held in memory. Use
+/// [`build_cache_from_legacy_dir`] for a whole catalog.
 ///
 /// # Errors
 ///
@@ -983,13 +992,11 @@ pub fn import_legacy_healpix_dir(dir: &Path) -> Result<Vec<StarRecord>> {
     Ok(stars)
 }
 
-/// Build a star-catalog cache directly from a legacy `healpix_NNNNNN.bin`
-/// directory — **RAM-bounded**.
+/// Build a star catalog directly from a folder of bins ([`crate::bins`]), one
+/// file in memory at a time.
 ///
 /// Collects and sorts the `.bin` paths, then streams them one file at a time
-/// through [`build_cache`]. RAM usage is bounded to one legacy file at a time
-/// (typically a few MB) plus `build_cache`'s per-pixel scratch files, making
-/// the full 78 M-star Gaia load feasible without OOM.
+/// through [`build_cache`], which writes scratch files beside the output.
 ///
 /// # Parameters
 ///

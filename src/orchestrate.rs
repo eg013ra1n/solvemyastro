@@ -1,13 +1,16 @@
-//! Blind plate-solve orchestration.
+//! One search from start to end. [`crate::solve`] and
+//! [`crate::solve_with_index`] run it, and run it again with other hints when it
+//! finds nothing; call those unless you want exactly one search.
 //!
-//! Implements the full solve pipeline:
 //! 1. Star detection via `astroimage::ImageAnalyzer::detect_fast`.
-//! 2. SNR-gated star selection (`select_fast_stars`).
-//! 3. autoFOV ladder (hinted ≤ 9 rungs, blind 14.25→0.57° ÷1.5).
+//! 2. SNR-gated star selection ([`crate::select`]).
+//! 3. A ladder of field sizes (with a scale hint at most 9 rungs around it, else
+//!    from 14.25° down to about 0.57° in steps of 1.5).
 //! 4. Square-spiral sky-cell search.
 //! 5. Per-cell: cone → gnomonic project → build quads → match → fit affine.
 //! 6. Seed WCS → inlier count → second-solve (full-field affine refit).
-//! 7. Optional SIP fit (`sip.rs`).
+//! 7. SIP fit ([`crate::sip`]), when configured and when the stars allow it.
+//! 8. The decision ([`crate::verify::scan_log10_odds`]).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1165,7 +1168,7 @@ fn required_inliers(catalog_stars: usize, n_detected: usize) -> usize {
 // Main solve entry point
 // ---------------------------------------------------------------------------
 
-/// Public solve entry — hint-derived/blind FOV ladder (no scale-bound override).
+/// One search, without the retries of [`crate::solve_with_index`].
 pub fn solve(
     image: &Path,
     hints: &SolveHints,
@@ -1191,8 +1194,8 @@ pub(crate) fn solve_with_stats(
 }
 
 /// Solve with the search confined to `scale_bounds = (lo, hi)` arcsec/px:
-/// the bounded ladder step B2 of [`crate::solve_with_index`] uses, public for
-/// the lab's wrong-scale arm. What is confined is the field-of-view ladder
+/// one search over a scale band, as [`crate::solve_with_index`] does when a scale
+/// hint proves wrong. None of the retries run. What is confined is the field-of-view ladder
 /// (the hints' scale and field of view are not used to build it) and the
 /// index search's scale band; a spiral candidate's own scale is checked only
 /// against the solver's absolute limits, not against `scale_bounds`.

@@ -1,3 +1,6 @@
+//! HEALPix cells (nested scheme): which cell a position falls in and which cells
+//! a cone touches. The catalogs are indexed at level 6.
+
 use cdshealpix::nested;
 
 /// HEALpix depth for catalog indexing. Level 6 = 49,152 pixels, ~0.84° each.
