@@ -1,3 +1,7 @@
+//! The bins: Gaia stars in one small file per HEALPix level-6 cell
+//! (`healpix_NNNNNN.bin`), sorted by magnitude. They are the step between the
+//! Gaia files and the star catalogs the solver reads.
+
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{self, Read, Write};
 
@@ -15,26 +19,35 @@ pub const RECORD_SIZE: usize = 14;
 /// A raw star record as stored on disk (a `healpix_NNNNNN.bin` entry).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BinRecord {
+    /// Right ascension, degrees (catalog epoch).
     pub ra: f32,
+    /// Declination, degrees (catalog epoch).
     pub dec: f32,
+    /// Magnitude times 1000.
     pub mag_raw: u16,
+    /// Proper motion in RA, 0.01 mas/yr.
     pub pmra_raw: i16,
+    /// Proper motion in Dec, 0.01 mas/yr.
     pub pmdec_raw: i16,
 }
 
 impl BinRecord {
+    /// The magnitude.
     pub fn mag(&self) -> f32 {
         self.mag_raw as f32 / 1000.0
     }
 
+    /// Proper motion in RA, mas/yr.
     pub fn pmra_mas_yr(&self) -> f64 {
         self.pmra_raw as f64 * 0.01
     }
 
+    /// Proper motion in Dec, mas/yr.
     pub fn pmdec_mas_yr(&self) -> f64 {
         self.pmdec_raw as f64 * 0.01
     }
 
+    /// Read one record.
     pub fn read_from<R: Read>(reader: &mut R) -> io::Result<Self> {
         let ra = reader.read_f32::<LittleEndian>()?;
         let dec = reader.read_f32::<LittleEndian>()?;
@@ -50,6 +63,7 @@ impl BinRecord {
         })
     }
 
+    /// Write one record.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
         writer.write_f32::<LittleEndian>(self.ra)?;
         writer.write_f32::<LittleEndian>(self.dec)?;

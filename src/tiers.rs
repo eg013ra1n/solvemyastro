@@ -7,6 +7,8 @@
 //! degree, each added on top of the ones before. Every cell is cut by the same
 //! counts, so a cell the files reached only in part gives a thinner band than
 //! a whole one; [`build_tiers`] says so when the coverage record shows it.
+//!
+//! Needs the `catalog` feature.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};

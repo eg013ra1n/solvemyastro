@@ -5,6 +5,53 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] — 2026-12-27
+
+Frames whose stars trail alike now solve, and the documentation was rewritten.
+Nothing in the API, the command line or the file formats changed: catalogs and
+index packs made for 0.4.1 work as they are.
+
+### Fixed
+
+- A frame whose stars all trail the same way solves around its position. The
+  solver leaves out detections that are too elongated (eccentricity over 0.8), and
+  on such a frame that can be most of its stars. When a search with a position
+  (`ra` and `dec`) finds nothing, it now runs once more on every detection.
+  Measured on real frames with the tiers 500 and 2000: five frames that failed
+  before solve in 1 to 6 s, and frames that solved in the first search are
+  unchanged, bit for bit and in time. A frame that nothing can solve takes about
+  3 s longer to fail. A frame of nothing but streaks is refused before the search,
+  as before.
+
+### Changed
+
+- `rustafits` 2.0 is accepted: the dependency is `>=1.9.1, <3` (was `1.9.1`). The
+  star detection used here is the same in both, bit for bit, on the same pixels.
+  rustafits 2.0 reads a few unusual files differently, a 16-bit FITS without
+  `BZERO` for one; its changelog lists them.
+
+  If your program uses `rustafits` 1.x itself, Cargo may now build 2.0 for
+  solvemyastro beside it. That is harmless unless you pass `astroimage::FastStar`
+  values to `select::select_fast_stars` or its two variants: the types of two
+  versions do not match. Then hold solvemyastro's copy to yours, for example with
+  `cargo update -p rustafits@2.0.0 --precise 1.10.0`, or move to 2.0.
+
+### Documentation
+
+- The README starts with a first solve on the published catalog. It says what each
+  hint does, what the solver refuses and where its limits are.
+- The API documentation has a worked example, the retries, errors and cancelling of
+  `solve`, and the units and conventions of the WCS: pixels are 0-based, and the
+  field rotation counts clockwise for a mirrored frame, and the SIP fit has constant
+  and linear terms.
+- Statements that were wrong are corrected: the published index packs serve fields
+  from about 1.3° and 0.65° (not 1.1° and 0.55°); a frame of 4000 mm needs both a
+  position and a scale; the checksum of a published index zip cannot be reproduced
+  by a rebuild, that of the `quads.smaq` in it can.
+- The `LICENSE` file (Apache-2.0), which the manifest already named, is included.
+- The crates.io package no longer carries the benchmarks and their data; they need
+  gigabytes of downloads and stay in the repository.
+
 ## [0.4.1] — 2026-11-28
 
 ### Fixed

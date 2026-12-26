@@ -1,5 +1,5 @@
 //! The publish tree: per-tier and per-pack zips with their SHA-256 sidecars
-//! and the two manifests ([`crate::manifest`]) a download path reads.
+//! and the two manifests ([`crate::manifest`]) a downloader reads.
 //!
 //! ```text
 //! <publish>/manifest.json            tier_<d>.zip   tier_<d>.zip.sha256
@@ -8,7 +8,10 @@
 //!
 //! A tier zip holds `tier_<d>/stars.smac`, a pack zip `<name>/quads.smaq`. The
 //! manifests are written with `serde_json::to_vec_pretty` in the field order
-//! of their structs, so the same inputs give the same bytes.
+//! of their structs. A zip records the time it was made, so the checksum of a zip
+//! differs from run to run even when the file inside is the same.
+//!
+//! Needs the `catalog` feature.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};

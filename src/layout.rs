@@ -1,16 +1,16 @@
 //! Where the installed catalog lives: the density-tier directories and the
 //! quad-index pack directories under a catalog root.
 //!
-//! The plate-solver consumes an additive stack of disjoint density tiers,
+//! The solver reads an additive stack of disjoint density tiers,
 //! installed as `tier_<density>/stars.smac` under the catalog root. This
 //! module finds those dirs (ascending density = base to deepest) so the caller
-//! can open each as a `StarCache` and pass `Caches::layered(..)` to the solver.
-//! A legacy single `stars.smac` directly under the root is supported as a
-//! 1-layer fallback so old installs keep solving.
+//! can open each as a [`StarCache`](crate::StarCache) and pass
+//! [`Caches::layered`](crate::Caches::layered) to the solver. A single
+//! `stars.smac` directly under the root counts as one layer.
 
 use std::path::{Path, PathBuf};
 
-/// The star cache file inside a tier (or a legacy catalog root).
+/// The star cache file inside a tier (or directly in a catalog folder).
 pub const STARS_FILE: &str = "stars.smac";
 
 /// Directory name of the tier with `density` stars per square degree.
@@ -30,10 +30,8 @@ pub fn tier_partial_dir_name(density: u32) -> String {
 
 /// Ordered `tier_<density>/` dirs (ascending density) under `catalog_root`.
 ///
-/// Falls back to `[catalog_root]` when no tiers exist but a legacy
-/// `stars.smac` is present directly under the root. Returns an empty `Vec`
-/// when neither tiers nor a legacy cache are found (caller surfaces the
-/// "catalog not installed" error).
+/// When there are no tiers but a `stars.smac` lies directly under the root, the
+/// answer is `[catalog_root]`. An empty `Vec` means that no catalog was found.
 pub fn discover_layers(catalog_root: &Path) -> Vec<PathBuf> {
     let mut tiers: Vec<(u32, PathBuf)> = match std::fs::read_dir(catalog_root) {
         Ok(rd) => rd

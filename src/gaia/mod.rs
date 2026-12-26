@@ -4,11 +4,13 @@
 //! optional MD5 check against the archive's `_MD5SUM.txt`.
 //!
 //! The raw files are the long-term archive; the bins can be rebuilt from them
-//! at any time (another magnitude limit, another RUWE rule) without a new
+//! at any time, with another magnitude limit for instance, without a new
 //! download. Nothing here downloads.
 //!
 //! The output does not depend on file order or thread count: every bin is
 //! written through [`crate::bins::write_records`], which sorts by a total key.
+//!
+//! Needs the `catalog` feature.
 
 pub(crate) mod binner;
 pub mod coverage;

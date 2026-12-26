@@ -1,7 +1,7 @@
 //! Bayesian log-odds verification: a foreground-vs-background likelihood ratio, the
-//! verification of a hypothesis as a Bayesian decision ([1] §2.4).
+//! verification of a hypothesis as a Bayesian decision (\[1\] §2.4).
 //!
-//! [1] D. Lang, D. W. Hogg, K. Mierle, M. Blanton, S. Roweis, The Astronomical Journal
+//! \[1\] D. Lang, D. W. Hogg, K. Mierle, M. Blanton, S. Roweis, The Astronomical Journal
 //! 139, 1782-1800 (2010), arXiv:0910.2233, §2.4.
 //!
 //! Two uses live here. [`log_odds`] scores the matched stars of a seed (the seed
@@ -10,9 +10,7 @@
 //! `ln d`, and its bar [`ACCEPT_LOG10_ODDS`] rises with the hypotheses tried
 //! ([`required_log10_odds`]).
 //!
-//! Replaces the brittle 5%-of-FOV-catalog inlier floor with a principled
-//! foreground-vs-background log-likelihood ratio. The Bayesian gate is
-//! density-adaptive by construction:
+//! The score adapts to the density of the field by construction:
 //!
 //! - More catalog stars in FOV → each match contributes less log-odds →
 //!   demands more matches in crowded fields (anti-false-positive).
@@ -36,10 +34,10 @@
 //! - `d_i`= pixel distance of each inlier from its predicted position
 
 /// Default threshold of the seed pre-filter: `log(1e6) ≈ 13.815`, odds 1,000,000:1
-/// in favour of the WCS being correct ([1], §2.4).
+/// in favour of the WCS being correct (\[1\], §2.4).
 pub const DEFAULT_LOG_ODDS_MIN: f64 = 13.815_510_557_964_274; // log(1e6)
 
-/// Default distractor fraction `d` of [1], §2.4's mixture: the share of image
+/// Default distractor fraction `d` of \[1\], §2.4's mixture: the share of image
 /// stars with no catalog counterpart (hot pixels, faint stars below the
 /// catalog, artefacts). A catalog star with no detection costs nothing.
 pub const DEFAULT_DISTRACTOR_FRACTION: f64 = 0.25;
@@ -103,7 +101,7 @@ pub fn log_odds(
     acc
 }
 
-/// The decision's bar: posterior odds 10^3 over a prior of 10^-6 ([1], §2.4).
+/// The decision's bar: posterior odds 10^3 over a prior of 10^-6 (\[1\], §2.4).
 pub const ACCEPT_LOG10_ODDS: f64 = 9.0;
 
 /// Beyond this many σ a test star has no counterpart and adds `ln d`.
@@ -209,7 +207,7 @@ impl<'a> RefGrid<'a> {
     }
 }
 
-/// The decision ([1], §2.4): the best prefix of the image stars, scored as a
+/// The decision (\[1\], §2.4): the best prefix of the image stars, scored as a
 /// foreground-versus-background likelihood ratio.
 ///
 /// Per test star `ln(p_F/p_B) = ln(d + (1 - d) · A / (2π σ² N_R) · exp(-r²/2σ²))`
@@ -328,7 +326,9 @@ impl Default for BayesianGateConfig {
 /// The accept/reject decision returned by [`accept_bayesian`].
 #[derive(Debug, Clone)]
 pub enum AcceptanceDecision {
+    /// The candidate passes.
     Accepted,
+    /// It does not, for this reason.
     Rejected(String),
 }
 

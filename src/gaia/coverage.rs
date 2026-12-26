@@ -22,8 +22,11 @@ const PIXELS_PER_CELL: u64 = 16;
 /// One file with a range in its name: level-8 pixels `from..=to`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoveredFile {
+    /// The file's name.
     pub name: String,
+    /// First level-8 pixel.
     pub from: u64,
+    /// Last level-8 pixel, included.
     pub to: u64,
 }
 

@@ -28,10 +28,6 @@
 //!
 //! The CD matrix is then just `a1/3600, b1/3600` on row 0 and
 //! `a2/3600, b2/3600` on row 1 — arcsec → degree conversion only.
-//!
-//! This mirrors `refine.rs::seed_similarity_from_affine` +
-//! `service::similarity_to_wcs` in the Athenaeum reference (clean
-//! reimplementation, not a dependency).
 
 use crate::{
     quad::Affine,

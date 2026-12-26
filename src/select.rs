@@ -2,8 +2,8 @@
 //!
 //! # Algorithm
 //!
-//! 1. Discard detections that are not shaped like stars — axis ratio over
-//!    [`MAX_AXIS_RATIO`], measured from the PSF refinement's per-axis σ.
+//! 1. Discard detections elongated past [`MAX_ECCENTRICITY`] (the solver's retry
+//!    on every detection keeps them).
 //! 2. Discard detections whose `snr ≤ SNR_THRESHOLD` (= 10.0).
 //! 3. Rank survivors by SNR descending (brightest first).
 //! 4. Cap at the pool-size ceiling (default 600).
@@ -22,10 +22,14 @@ const SNR_THRESHOLD: f32 = 10.0;
 /// of a line rather than a catalogue position, so quads built on such points
 /// match nothing real — and the solver, unable to match them at the true
 /// scale, walks its autoFOV ladder until something "fits" at a wildly wrong
-/// one. Measured on wind-shaken frames (2026-09-05): 98–99 % of their
+/// one. Measured on wind-shaken frames: 98–99 % of their
 /// detections exceed 0.8, against 8–10 % on healthy frames and on trailed
 /// frames that still solve correctly, so the cut empties the pool exactly on
 /// the frames that have nothing to offer and barely touches the rest.
+///
+/// A frame between the two, its stars trailed alike, loses many good stars
+/// here. When the hinted search finds nothing on what is left, it runs once
+/// more on every detection.
 ///
 /// Read from `FastStar::eccentricity`, which the detector measures from
 /// second moments for EVERY detection. The per-axis σ of the PSF fit cannot
@@ -36,6 +40,23 @@ pub const MAX_ECCENTRICITY: f32 = 0.8;
 /// Is this detection shaped like a star rather than a streak?
 fn is_pointlike(eccentricity: f32) -> bool {
     eccentricity <= MAX_ECCENTRICITY
+}
+
+/// Which detections a search may match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pool {
+    /// Those shaped like stars ([`MAX_ECCENTRICITY`]).
+    Round,
+    /// Every detection, whatever its shape: one retry around a position. A
+    /// frame whose stars trail alike moves none of them against the others, so
+    /// its elongated stars match the catalog as round ones do.
+    All,
+}
+
+impl Pool {
+    fn keeps(self, eccentricity: f32) -> bool {
+        self == Pool::All || is_pointlike(eccentricity)
+    }
 }
 
 /// Select the quad-building star pool from raw `detect_fast` detections.
@@ -103,20 +124,24 @@ pub const DEFAULT_MAX: usize = 600;
 /// Convenience wrapper for `astroimage::FastStar`.
 ///
 /// Call this when you have a `&[astroimage::FastStar]` — it wires the
-/// accessor for you.  The `astroimage` dep is always present (rustafits path
-/// dep), so no feature gate is needed.
-///
-/// ```ignore
-/// use solvemyastro::select::select_fast_stars;
-/// let pool = select_fast_stars(&result.stars, solvemyastro::select::DEFAULT_MAX);
-/// ```
+/// accessor for you, and drops detections elongated past [`MAX_ECCENTRICITY`]
+/// first. (`astroimage` is the library name of the `rustafits` package.)
 pub fn select_fast_stars(
     stars: &[astroimage::FastStar],
     max: usize,
 ) -> Vec<(f64, f64)> {
-    let round: Vec<&astroimage::FastStar> =
-        stars.iter().filter(|s| is_pointlike(s.eccentricity)).collect();
-    select_stars_for_quads(&round, max, |s: &&astroimage::FastStar| (s.x, s.y, s.snr))
+    select_pool(stars, max, Pool::Round)
+}
+
+/// [`select_fast_stars`] over the given [`Pool`].
+pub(crate) fn select_pool(
+    stars: &[astroimage::FastStar],
+    max: usize,
+    pool: Pool,
+) -> Vec<(f64, f64)> {
+    let kept: Vec<&astroimage::FastStar> =
+        stars.iter().filter(|s| pool.keeps(s.eccentricity)).collect();
+    select_stars_for_quads(&kept, max, |s: &&astroimage::FastStar| (s.x, s.y, s.snr))
 }
 
 /// Select the quad-building star pool from `detect_fast` detections, returning
@@ -161,7 +186,7 @@ pub fn select_fast_stars_with_sigma(
 /// Select the quad-building star pool, returning refined positions, pass-1
 /// positions, and per-star centroid σ in the same SNR-ranked order.
 ///
-/// Used by the Phase-4 compare-and-keep-better guard in the precise profile.
+/// Used by the precise profile, which solves on both and keeps the better.
 /// The returned tuple is `(refined_x, refined_y, raw_x, raw_y, σx, σy)`.
 ///
 /// `raw_x`/`raw_y` mirror `FastStar::raw_x`/`raw_y` — the pass-1
@@ -178,11 +203,21 @@ pub fn select_fast_stars_with_raw(
     stars: &[astroimage::FastStar],
     max: usize,
 ) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+    select_pool_with_raw(stars, max, Pool::Round)
+}
+
+/// [`select_fast_stars_with_raw`] over the given [`Pool`]: same length and
+/// order as [`select_pool`] with the same arguments.
+pub(crate) fn select_pool_with_raw(
+    stars: &[astroimage::FastStar],
+    max: usize,
+    pool: Pool,
+) -> Vec<(f64, f64, f64, f64, f64, f64)> {
     // Gate: keep only SNR > threshold, same predicate as select_fast_stars.
     // Carry: (x, y, snr, raw_x, raw_y, sx, sy).
     let mut passing: Vec<(f32, f32, f32, f32, f32, f32, f32)> = stars
         .iter()
-        .filter(|s| is_pointlike(s.eccentricity))
+        .filter(|s| pool.keeps(s.eccentricity))
         .map(|s| (s.x, s.y, s.snr, s.raw_x, s.raw_y, s.sx, s.sy))
         .filter(|&(_, _, snr, _, _, _, _)| snr > SNR_THRESHOLD)
         .collect();
@@ -227,6 +262,23 @@ mod tests {
         assert!(is_pointlike(0.8), "exactly at the limit stays");
         assert!(!is_pointlike(0.81), "past the limit is a streak");
         assert!(!is_pointlike(0.98), "where a wind-shaken frame's detections live");
+    }
+
+    /// The pool of every detection keeps the elongated ones the star-shaped pool drops, and its two selectors agree
+    /// in length and order, as the star-shaped pool's do.
+    #[test]
+    fn every_detection_keeps_the_elongated_ones_in_one_order() {
+        let star = |x: f32, snr: f32, eccentricity: f32| astroimage::FastStar {
+            x, y: 1.0, raw_x: x, raw_y: 1.0, peak: 1.0, flux: 1.0, snr, eccentricity, sx: 0.0, sy: 0.0, fwhm: 0.0,
+        };
+        let stars = [star(1.0, 20.0, 0.3), star(2.0, 90.0, 0.95), star(3.0, 50.0, 0.88), star(4.0, 5.0, 0.2)];
+        let xs = |pool| select_pool(&stars, 600, pool).iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(xs(Pool::Round), [1.0]);
+        assert_eq!(xs(Pool::All), [2.0, 3.0, 1.0], "by SNR, the faint one still out");
+        for pool in [Pool::Round, Pool::All] {
+            let raw: Vec<f64> = select_pool_with_raw(&stars, 600, pool).iter().map(|p| p.0).collect();
+            assert_eq!(raw, xs(pool));
+        }
     }
 
     /// The moments are measured for every detection, so there is no "unknown"

@@ -1,22 +1,39 @@
-//! WCS solution with optional SIP distortion.
+//! The WCS type: a gnomonic (TAN) projection with a CD matrix, and optional SIP
+//! distortion.
 //!
-//! Phase 0: the linear (CD-matrix + gnomonic TAN) transform is fully
-//! implemented and usable. SIP polynomials are carried but evaluate to 0
-//! until Phase 2 fits them — so the type behaves as a clean linear WCS
-//! today and gains precision (sub-pixel, distortion) without an API change.
+//! Pixels are 0-based, with `(0, 0)` at the centre of the first pixel of the
+//! file; `y` counts the rows in file order. FITS headers count from 1, so
+//! `CRPIX1 = crpix.0 + 1` and `CRPIX2 = crpix.1 + 1`.
+//!
+//! ```
+//! use solvemyastro::WcsSolution;
+//!
+//! let step = 1.5 / 3600.0; // 1.5 arcsec per pixel
+//! let wcs = WcsSolution {
+//!     crpix: (2000.0, 1500.0),
+//!     crval: (180.0, 40.0),
+//!     cd: [[-step, 0.0], [0.0, step]], // east to the left, north up
+//!     sip_forward: None,
+//!     sip_reverse: None,
+//! };
+//! let (ra, dec) = wcs.pixel_to_sky(2000.0, 1500.0);
+//! assert!((ra - 180.0).abs() < 1e-9 && (dec - 40.0).abs() < 1e-9);
+//! assert!((wcs.pixel_scale_arcsec() - 1.5).abs() < 1e-6);
+//! ```
 
 /// SIP forward/reverse distortion polynomial. `coeffs[i][j]` is the
-/// coefficient of `u^i v^j`. Empty ⇒ identity (0 distortion).
+/// coefficient of `u^i v^j`. The solver's fits have non-zero constant and
+/// linear terms too, so write all of them to a header. Empty ⇒ no distortion.
 #[derive(Clone, Debug, Default)]
 pub struct SipCoefficients {
+    /// Highest total power of the polynomial.
     pub order: u8,
     /// Triangular coefficient table indexed `[i][j]`, i+j ≤ order.
     pub coeffs: Vec<Vec<f64>>,
 }
 
 impl SipCoefficients {
-    /// Distortion offset for intermediate pixel (u, v). Returns 0 until
-    /// Phase 2 populates `coeffs`.
+    /// Distortion offset at the pixel offset `(u, v)` from the reference pixel.
     pub fn evaluate(&self, u: f64, v: f64) -> f64 {
         let mut acc = 0.0;
         for (i, row) in self.coeffs.iter().enumerate() {
@@ -65,7 +82,8 @@ pub(crate) mod tan {
 pub struct WcsSolution {
     /// Reference pixel (0-based), typically image centre.
     pub crpix: (f64, f64),
-    /// Sky at the reference pixel (RA, Dec) degrees.
+    /// The projection's tangent point (RA, Dec), degrees: the sky at the
+    /// reference pixel when there is no SIP distortion.
     pub crval: (f64, f64),
     /// CD matrix (deg/px): `cd[0]=CD1_*`, `cd[1]=CD2_*`.
     pub cd: [[f64; 2]; 2],
@@ -76,6 +94,7 @@ pub struct WcsSolution {
 }
 
 impl WcsSolution {
+    /// Sky position (RA, Dec), degrees, of the pixel `(x, y)`, 0-based.
     pub fn pixel_to_sky(&self, x: f64, y: f64) -> (f64, f64) {
         let (mut u, mut v) = (x - self.crpix.0, y - self.crpix.1);
         if let Some((a, b)) = &self.sip_forward {
@@ -88,6 +107,9 @@ impl WcsSolution {
         tan::tangent_to_sky(xi, eta, self.crval.0, self.crval.1)
     }
 
+    /// Pixel `(x, y)`, 0-based, of a sky position in degrees. Meant for
+    /// positions near the frame: a gnomonic projection has no answer 90 degrees
+    /// and more from its centre.
     pub fn sky_to_pixel(&self, ra: f64, dec: f64) -> (f64, f64) {
         let (xi, eta) = tan::sky_to_tangent(ra, dec, self.crval.0, self.crval.1);
         let det = self.cd[0][0] * self.cd[1][1] - self.cd[0][1] * self.cd[1][0];
@@ -112,7 +134,9 @@ impl WcsSolution {
         (sx * sy).sqrt() * 3600.0
     }
 
-    /// Field rotation (deg, N through E).
+    /// Field rotation, degrees in `[0, 360)`: the angle from the image's +Y axis
+    /// to north, counter-clockwise with +X to the right and +Y up. For a mirrored
+    /// frame (CD matrix with a positive determinant) it counts clockwise.
     pub fn field_rotation_deg(&self) -> f64 {
         let mut d = (-self.cd[0][1]).atan2(self.cd[1][1]).to_degrees();
         if d < 0.0 {
