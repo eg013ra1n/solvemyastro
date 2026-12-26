@@ -114,9 +114,11 @@ What to expect:
   index. Tested down to a field of 0.34° (4000 mm on an APS-C sensor).
 - **One of them, or none**: use the index. Without it the solver scans the sky,
   which takes from seconds to minutes.
-- **A wrong hint** is not final. When nothing is found, the solver retries by
-  itself: on every detected star, at other scales, then over the whole sky. The
-  retries can take minutes. If you do not trust a hint, leave it out.
+- **A wrong position** is not final. When a search with `--ra` and `--dec` finds
+  nothing, the solver retries by itself: on every detected star, at other scales,
+  then over the whole sky at the scale you gave. The retries can take minutes.
+- **A wrong scale without a position** gets no retry. If you do not trust a hint,
+  leave it out.
 - **Narrow fields**, under about 0.4°, need both position and scale. With one of
   them or none, the test frames of 0.34° all failed.
 - **Very wide fields**: a normal 35 mm lens on an APS-C sensor (38°) is about the
@@ -145,8 +147,8 @@ solvemyastro solve <image> (--tiers <dir> | --catalog <dir>) [--index <pack>]...
 solvemyastro info <dir>
 solvemyastro ingest --gaia <dir> --out <bins> [--mag-limit 21] [--jobs 4] [--verify]
 solvemyastro build-tiers --bins <bins> --out <tiers> [--epoch 2016]
-solvemyastro build-index --tiers <tiers> --out <pack> [--preset base|narrow]
-                   [--min-depth 2] [--max-depth 7] [--stars-per-cell 10] [--quads-per-cell 8]
+solvemyastro build-index --tiers <tiers> --out <pack> [--preset base|narrow |
+                   [--min-depth 2] [--max-depth 7] [--stars-per-cell 10] [--quads-per-cell 8]]
 solvemyastro package [--tiers <tiers>] [--index <name>=<pack>]... --out <publish>
 solvemyastro build-cache --bins <bins> --out <cache> [--epoch 2016]
 solvemyastro build-bright-cache --from <cache> --out <cache> [--bright-floor 14]
@@ -274,9 +276,9 @@ publishes a catalog adds it.
 The benchmark is 38 real frames, from a telescope at 0.39 arcsec/px to a lens at
 6 arcsec/px. With the four tiers, 0.4.2 solves 37 of them, with hints and blind; the
 other is a 24 mm lens frame with a field of about 85°, out of scope. No solution is
-wrong. The RMS is under 1 pixel on 33 of the 37. A blind solve took 0.2 to 3.6 s per
-frame with both index packs, on 7 threads of a desktop computer. The first tier alone
-was enough to solve the 37 blind.
+wrong. The RMS is under 1 pixel on 33 of the 37. Blind, the `solve` command with both
+index packs took 0.2 to 3.6 s per frame on 7 threads of a desktop computer. The first
+tier alone was enough to solve the 37 blind.
 
 To run it, work in a clone of the
 [repository](https://github.com/eg013ra1n/solvemyastro); the crates.io package does
