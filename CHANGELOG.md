@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The `rustafits` dependency takes 1.9.1 up to, and not including, 3.0, so that an application on rustafits 2.0 builds
-  one copy of it. On the same pixels 2.0 lists the same stars as 1.10, bit for bit. It reads a 16-bit FITS without `BZERO`
-  as signed values, as written, so only the solve of such a file can differ.
+  one copy of it. On the same pixels 2.0 lists the same stars as 1.10, bit for bit. It reads a few
+  unusual files differently (a 16-bit FITS without `BZERO`, for one: signed values, as written); its changelog lists them.
 
 ### Added
 
