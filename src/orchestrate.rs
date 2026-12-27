@@ -409,6 +409,26 @@ fn union_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
     u
 }
 
+/// A candidate past the seed pre-filter that matched too few stars of the
+/// ladder's list to be refitted, kept for [`second_look`].
+struct HeldTrial {
+    trial: TrialResult,
+    /// The trace of its first look; the second one carries it on.
+    first_look: VerifyTrace,
+}
+
+/// What a look at a candidate's seed found, the input of [`decide_candidate`].
+struct SeedLook<'a> {
+    /// The verification stars around the seed, from `verify_level` of the ladder.
+    verify_stars: &'a [CatalogStar],
+    verify_level: usize,
+    /// The seed's inliers among them at `tol_px`: predicted and detected pixel.
+    seed_pairs: &'a [((f64, f64), (f64, f64))],
+    tol_px: f64,
+    /// Hypotheses verified in the solve when the look was taken.
+    hypotheses: usize,
+}
+
 /// Counters shared by every search pass and fallback step of one solve:
 /// hypotheses verified (H of the decision's threshold), candidates past the
 /// seed pre-filter, and every verify trace in the order it was made.
@@ -1537,6 +1557,7 @@ pub(crate) fn solve_inner(
         star_sigmas: star_sigmas.as_deref(),
         image_pts_raw: image_pts_raw.as_deref(),
         stats,
+        held: Mutex::new(Vec::new()),
     };
     // Quad-index search first when the hints leave position or scale open:
     // it costs the same anywhere on the sky, where the spiral's cost grows
@@ -1646,7 +1667,12 @@ pub(crate) fn solve_inner(
         "primary search found nothing — retrying with density-balanced quad pools"
     );
     let mut fallback_pass = PassTrace::new(true);
-    let fallback_result = run_search(&ctx, true, &mut fallback_pass);
+    // A held candidate is looked at again only when both passes found nothing,
+    // so it never takes the place of one that solves the frame by itself.
+    let fallback_result = match run_search(&ctx, true, &mut fallback_pass) {
+        Ok(None) => second_look(&ctx, &mut fallback_pass),
+        found => found,
+    };
     trace.passes.push(fallback_pass);
     match fallback_result {
         Err(e) => {
@@ -1814,6 +1840,20 @@ struct SearchCtx<'a> {
     image_pts_raw: Option<&'a [(f64, f64)]>,
     /// Hypothesis count and verify traces shared by every step of the solve.
     stats: &'a SolveStats,
+    /// Candidates of this search waiting for [`second_look`].
+    held: Mutex<Vec<HeldTrial>>,
+}
+
+impl SearchCtx<'_> {
+    /// The reference stars a frame should hold for its verification.
+    fn density_floor(&self) -> usize {
+        (self.image_pts.len() / VERIFY_DENSITY_DIV).clamp(VERIFY_DENSITY_MIN, VERIFY_DENSITY_MAX)
+    }
+
+    /// The magnitude limits of the verification ladder, brightest first.
+    fn verify_levels(&self) -> [f32; 3] {
+        [VERIFY_MAG_LIMIT, VERIFY_MID_MAG_LIMIT, self.cfg.catalog_mag_limit]
+    }
 }
 
 /// One search pass over the autoFOV ladder × square spiral.
@@ -2191,9 +2231,9 @@ fn run_index_search(
     outcome
 }
 
-/// Verify `trials` in order: seed inliers and log-odds, the full-field refit,
-/// SIP, and the decision on the final WCS. The first trial that passes
-/// all of them is returned as the solution; every rejection is recorded in
+/// Verify `trials` in order: seed inliers and log-odds, then
+/// [`decide_candidate`]. The first trial that passes
+/// all of it is returned as the solution; every rejection is recorded in
 /// `rt`. Shared by the spiral search and the quad-index search.
 fn verify_trials(
     ctx: &SearchCtx,
@@ -2206,17 +2246,13 @@ fn verify_trials(
         width,
         height,
         long_px,
-        total_detected,
         cones,
         cfg,
         obs_epoch,
-        t0,
         cancel,
         timing,
         truth,
         frame_name,
-        star_sigmas,
-        image_pts_raw,
         stats,
         ..
     } = ctx;
@@ -2347,9 +2383,8 @@ fn verify_trials(
             // floored at 8) so a healthy density forces continue-to-next-tier.
             // We *always* keep the deepest non-empty result so even if no tier hits
             // the floor we still try verification rather than silently dropping.
-            let density_floor =
-                (image_pts.len() / VERIFY_DENSITY_DIV).clamp(VERIFY_DENSITY_MIN, VERIFY_DENSITY_MAX);
-            let verify_levels = [VERIFY_MAG_LIMIT, VERIFY_MID_MAG_LIMIT, cfg.catalog_mag_limit];
+            let density_floor = ctx.density_floor();
+            let verify_levels = ctx.verify_levels();
             // The ladder level `verify_stars` stopped at (the decision's list starts there).
             let mut verify_level = 0usize;
             let verify_stars = {
@@ -2458,6 +2493,121 @@ fn verify_trials(
 
             stats.count_prefilter_passed();
 
+            let look = SeedLook {
+                verify_stars: &verify_stars,
+                verify_level,
+                seed_pairs: &seed_pairs,
+                tol_px,
+                hypotheses: hypotheses_so_far,
+            };
+            if let Some(sol) = decide_candidate(ctx, trial, &look, v, rt, true) {
+                return Ok(Some(sol));
+            }
+        } // end 'candidates loop
+    Ok(None)
+}
+
+/// The candidates held by [`verify_trials`], in the order they were found, each
+/// against a list deep enough for the frame itself.
+///
+/// The ladder of the first look stops on the stars of its cone, about 2.6 times
+/// the frame's area, so a narrow frame can be left with a handful of them and a
+/// right seed with 4 or 5 matches: too few to refit. Here the ladder is followed
+/// until the frame holds [`SearchCtx::density_floor`] stars, the rule
+/// [`decision_references`] has; the refit, the SIP fit and the decision are those of
+/// any candidate, and the decision alone says whether the match is chance.
+fn second_look(ctx: &SearchCtx, pass_trace: &mut PassTrace) -> Result<Option<SolveSolution>> {
+    let held = std::mem::take(&mut *ctx.held.lock().unwrap_or_else(|e| e.into_inner()));
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let mut rt = RungTrace::new(0, 0, 0.0, 0);
+    let mut found = None;
+    for HeldTrial { trial, first_look } in held {
+        if ctx.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            anyhow::bail!("cancelled");
+        }
+        let (ra, dec) = (first_look.seed_ra, first_look.seed_dec);
+        let radius = (ctx.long_px as f64 * trial.scale_arcsec / 3600.0 * 0.75).min(88.0);
+        let mut verify_stars = Vec::new();
+        let mut verify_level = 0usize;
+        for (level, &mag_lim) in ctx.verify_levels().iter().enumerate() {
+            let t = Instant::now();
+            let cone = ctx.cones.verify_cone(ra, dec, radius, mag_lim, ctx.obs_epoch);
+            TimingProfile::add(&ctx.timing.cone_ns, t.elapsed());
+            ctx.timing.cone_calls.fetch_add(1, Ordering::Relaxed);
+            match cone {
+                Ok(s) if s.len() > verify_stars.len() => {
+                    verify_stars = s;
+                    verify_level = level;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    frame = %ctx.frame_name,
+                    mag_limit = mag_lim,
+                    error = %e,
+                    "second look reference cone failed"
+                ),
+            }
+            let in_frame = references_in_frame(&trial.wcs, &verify_stars, ctx.width, ctx.height);
+            if in_frame.len() >= ctx.density_floor() {
+                break;
+            }
+        }
+        let tol_px = first_look.tol_px;
+        let (_, _, seed_pairs) =
+            count_inliers(&trial.wcs, &verify_stars, ctx.image_pts, ctx.width, ctx.height, tol_px);
+        let hypotheses = ctx.stats.hypotheses();
+        let look = SeedLook {
+            verify_stars: &verify_stars,
+            verify_level,
+            seed_pairs: &seed_pairs,
+            tol_px,
+            hypotheses,
+        };
+        let v = VerifyTrace { hypotheses_so_far: hypotheses, reject_reason: None, ..first_look };
+        found = decide_candidate(ctx, trial, &look, v, &mut rt, false);
+        if found.is_some() {
+            break;
+        }
+    }
+    pass_trace.rungs.push(rt);
+    Ok(found)
+}
+
+/// The refit of a candidate over its seed's inliers, SIP, and the decision on the
+/// final WCS. `None` is a refusal, recorded in `rt`. With `hold`, a candidate
+/// under `min_final_inliers` is refused before the decision and kept for
+/// [`second_look`].
+fn decide_candidate(
+    ctx: &SearchCtx,
+    trial: TrialResult,
+    look: &SeedLook,
+    mut v: VerifyTrace,
+    rt: &mut RungTrace,
+    hold: bool,
+) -> Option<SolveSolution> {
+    let &SearchCtx {
+        image_pts,
+        image_center,
+        width,
+        height,
+        total_detected,
+        cones,
+        cfg,
+        obs_epoch,
+        t0,
+        timing,
+        frame_name,
+        star_sigmas,
+        image_pts_raw,
+        ..
+    } = ctx;
+    let &SeedLook { verify_stars, verify_level, seed_pairs, tol_px, hypotheses } = look;
+    let seed_inliers = seed_pairs.len();
+    let verify_radius =
+        (ctx.long_px as f64 * trial.scale_arcsec / 3600.0 * 0.75).min(88.0);
+
             // 7. Second solve — full-field affine refit over inlier pairs.
             //
             // Fast path (≥ 50 seed inliers): existing single `refit_affine`
@@ -2477,11 +2627,11 @@ fn verify_trials(
                     // `refit_affine_iter` re-gathers pairs internally at
                     // `refit_tol`, so we don't need a pre-gather step.
                     refit_affine_iter(
-                        &seed_pairs,
+                        seed_pairs,
                         image_center,
                         &trial.wcs,
-                        &verify_stars,
-                        &image_pts,
+                        verify_stars,
+                        image_pts,
                         width,
                         height,
                         tol_px,
@@ -2491,8 +2641,8 @@ fn verify_trials(
                     let t = Instant::now();
                     let (_, _, refit_pairs) = count_inliers(
                         &trial.wcs,
-                        &verify_stars,
-                        &image_pts,
+                        verify_stars,
+                        image_pts,
                         width,
                         height,
                         refit_tol,
@@ -2508,7 +2658,7 @@ fn verify_trials(
                         // Keep the refitted WCS only when it doesn't degrade
                         // the inlier count (sanity guard against edge cases).
                         let t = Instant::now();
-                        let (ri, _, _) = count_inliers(&refitted, &verify_stars, &image_pts, width, height, tol_px);
+                        let (ri, _, _) = count_inliers(&refitted, verify_stars, image_pts, width, height, tol_px);
                         TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
                         timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
                         if ri >= seed_inliers {
@@ -2531,8 +2681,8 @@ fn verify_trials(
             let t = Instant::now();
             let (final_inliers, final_rss, _) = count_inliers(
                 &final_wcs,
-                &verify_stars,
-                &image_pts,
+                verify_stars,
+                image_pts,
                 width,
                 height,
                 tol_px,
@@ -2540,11 +2690,15 @@ fn verify_trials(
             TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
             timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
 
-            if final_inliers < cfg.min_final_inliers {
+            if hold && final_inliers < cfg.min_final_inliers {
                 v.final_inliers = final_inliers;
                 v.reject_reason = Some(format!("final_inliers {final_inliers} < min_final_inliers {}", cfg.min_final_inliers));
-                rt.verifies.push(v);
-                continue 'candidates;
+                rt.verifies.push(v.clone());
+                ctx.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(HeldTrial { trial, first_look: v });
+                return None;
             }
 
             let final_scale = final_wcs.pixel_scale_arcsec();
@@ -2595,7 +2749,7 @@ fn verify_trials(
                     // Precise profile: annealed, σ-weighted, σ-clipped SIP fit.
                     crate::sip::fit_sip_annealed(
                         &final_wcs,
-                        &verify_stars,
+                        verify_stars,
                         image_pts,
                         star_sigmas,
                         width,
@@ -2607,7 +2761,7 @@ fn verify_trials(
                     // Fast profile: existing two-stage SIP fit — byte-identical.
                     crate::sip::fit_sip(
                         &final_wcs,
-                        &verify_stars,
+                        verify_stars,
                         image_pts,
                         width,
                         height,
@@ -2619,7 +2773,7 @@ fn verify_trials(
                 match sip_result {
                     Some(w_ref) => {
                         let t = Instant::now();
-                        let (si_ref, srss_ref, sip_pairs_ref) = count_inliers(&w_ref, &verify_stars, image_pts, width, height, tol_px);
+                        let (si_ref, srss_ref, sip_pairs_ref) = count_inliers(&w_ref, verify_stars, image_pts, width, height, tol_px);
                         TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
                         timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
                         let srms_ref = if si_ref > 0 { (srss_ref / si_ref as f64).sqrt() } else { f64::MAX };
@@ -2636,7 +2790,7 @@ fn verify_trials(
                                 // Fit pass-1 SIP (uniform weights — same as fast path).
                                 let w_raw_opt = crate::sip::fit_sip(
                                     &final_wcs,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2648,7 +2802,7 @@ fn verify_trials(
                                         let t2 = Instant::now();
                                         let (si_raw, srss_raw, _) = count_inliers(
                                             &w_raw,
-                                            &verify_stars,
+                                            verify_stars,
                                             raw_pts,
                                             width,
                                             height,
@@ -2749,7 +2903,7 @@ fn verify_trials(
                             image_pts_raw.and_then(|raw_pts| {
                                 let w_raw = crate::sip::fit_sip(
                                     &final_wcs,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2759,7 +2913,7 @@ fn verify_trials(
                                 let t2 = Instant::now();
                                 let (si_raw, srss_raw, _) = count_inliers(
                                     &w_raw,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2810,10 +2964,10 @@ fn verify_trials(
             let (refs, reference_mag_limit) = {
                 let (centre_ra, centre_dec) = sip_wcs.pixel_to_sky(width / 2.0, height / 2.0);
                 decision_references(
-                    references_in_frame(&sip_wcs, &verify_stars, width, height),
+                    references_in_frame(&sip_wcs, verify_stars, width, height),
                     verify_level,
-                    &verify_levels,
-                    density_floor,
+                    &ctx.verify_levels(),
+                    ctx.density_floor(),
                     |mag_lim| {
                         let t = Instant::now();
                         let res = cones.verify_cone(
@@ -2853,7 +3007,7 @@ fn verify_trials(
             let scan = scan_with(&trial.own_stars);
             let scan_quad4 = scan_with(&trial.quad4);
             let required_odds =
-                crate::verify::required_log10_odds(cfg.accept_log10_odds, hypotheses_so_far);
+                crate::verify::required_log10_odds(cfg.accept_log10_odds, hypotheses);
             if let Some(last) = rt.verifies.last_mut() {
                 last.reference_stars = refs.len();
                 last.reference_mag_limit = reference_mag_limit;
@@ -2875,7 +3029,7 @@ fn verify_trials(
                 test_stars = scan.test_stars,
                 peak_rank = scan.peak_rank,
                 scan_matched = scan.scan_matched,
-                hypotheses = hypotheses_so_far,
+                hypotheses,
                 required_log10_odds = required_odds,
                 "solve decision"
             );
@@ -2889,7 +3043,7 @@ fn verify_trials(
                     last.accepted = false;
                     last.reject_reason = Some(reason);
                 }
-                continue 'candidates;
+                return None;
             }
             let inlier_ratio = scan.matched_stars as f64 / refs.len() as f64;
             let solve_time_ms = t0.elapsed().as_millis() as u64;
@@ -2902,12 +3056,12 @@ fn verify_trials(
             // zero cost in normal solves.
             if crate::diag::dump_residuals_enabled() {
                 let (_, _, resid_pairs) =
-                    count_inliers(&sip_wcs, &verify_stars, &image_pts, width, height, tol_px);
+                    count_inliers(&sip_wcs, verify_stars, image_pts, width, height, tol_px);
                 crate::diag::dump_residual_field(frame_name, &resid_pairs);
             }
 
 
-            return Ok(Some(SolveSolution {
+            Some(SolveSolution {
                 pixel_scale_arcsec: sip_wcs.pixel_scale_arcsec(),
                 field_rotation_deg: sip_wcs.field_rotation_deg(),
                 matched_stars: scan.matched_stars,
@@ -2917,7 +3071,7 @@ fn verify_trials(
                 inlier_ratio,
                 log10_odds: scan.log10_odds,
                 reference_stars_in_frame: refs.len(),
-                hypotheses_verified: hypotheses_so_far,
+                hypotheses_verified: hypotheses,
                 catalog_used: "gaia_dr3".to_string(),
                 algorithm: "solvemyastro".to_string(),
                 solve_time_ms,
@@ -2925,9 +3079,7 @@ fn verify_trials(
                 // psf_fwhm_px is patched in by solve_inner after run_search returns,
                 // since only solve_inner has the PSF detection result in scope.
                 psf_fwhm_px: None,
-            }));
-        } // end 'candidates loop
-    Ok(None)
+            })
 }
 
 // ---------------------------------------------------------------------------
@@ -3487,5 +3639,115 @@ mod orchestrate_unit_tests {
             (None, None) => {} // both failed — deterministic by being consistent
             _ => panic!("prosac produced different Some/None results on identical inputs"),
         }
+    }
+
+    // ---- the second look ----
+
+    /// A 2"/px frame of 1600 x 1600 px with `faint` detections, four bright stars whose places a
+    /// seed predicts to 0.3 px, and a catalog whose bright end leaves only those four in the frame.
+    /// Returns what the first look and the second one make of the seed, and how many were held.
+    fn looks(faint: &[(f64, f64)]) -> (Option<SolveSolution>, usize, Option<SolveSolution>) {
+        const SIZE: f64 = 1600.0;
+        let wcs = WcsSolution {
+            crpix: (SIZE / 2.0, SIZE / 2.0),
+            crval: (150.0, 20.0),
+            cd: [[-2.0 / 3600.0, 0.0], [0.0, 2.0 / 3600.0]],
+            sip_forward: None,
+            sip_reverse: None,
+        };
+        let bright = [(300.0, 350.0), (1250.0, 280.0), (420.0, 1300.0), (1180.0, 1240.0)];
+        let record = |(x, y): (f64, f64), mag: f32| {
+            let (ra, dec) = wcs.pixel_to_sky(x, y);
+            crate::StarRecord { ra, dec, mag, pmra_mas_yr: 0.0, pmdec_mas_yr: 0.0 }
+        };
+        let mut stars: Vec<crate::StarRecord> = bright.iter().map(|&p| record(p, 11.0)).collect();
+        // Eight more in the cone and outside the frame: the ladder stops at the bright level.
+        stars.extend((0..8).map(|k| record((100.0 + 200.0 * k as f64, -60.0), 11.0)));
+        stars.extend((0..36).map(|k| record(faint_place(k), 13.0)));
+        let tmp = tempfile::tempdir().unwrap();
+        crate::cache::build_cache(stars, tmp.path(), 2016.0, |_| {}).unwrap();
+        let deep = StarCache::open(tmp.path()).unwrap();
+        let pixels = PixelCache::new(2016.0);
+
+        let mut image_pts = bright.to_vec();
+        image_pts.extend_from_slice(faint);
+        let mut seed = wcs.clone();
+        seed.crpix.0 += 0.3;
+        let (cfg, timing, stats) = (SolveConfig::default(), TimingProfile::default(), SolveStats::new());
+        let ctx = SearchCtx {
+            image_pts: &image_pts,
+            image_quads: &[],
+            group_size: 4,
+            min_quads: 3,
+            image_center: (SIZE / 2.0, SIZE / 2.0),
+            width: SIZE,
+            height: SIZE,
+            long_px: SIZE as usize,
+            total_detected: image_pts.len(),
+            rungs: &[],
+            center: None,
+            search_radius: 1.0,
+            cones: ConeSource::Legacy { deep: &deep, deep_pc: &pixels, bright: None, bright_pc: None },
+            cfg: &cfg,
+            obs_epoch: 2016.0,
+            t0: Instant::now(),
+            cancel: None,
+            timing: &timing,
+            truth: None,
+            frame_name: "second_look",
+            star_sigmas: None,
+            image_pts_raw: None,
+            stats: &stats,
+            held: Mutex::new(Vec::new()),
+        };
+        let trial = TrialResult {
+            tangent: seed.crval,
+            scale_arcsec: seed.pixel_scale_arcsec(),
+            wcs: seed,
+            quad_match_pairs: 4,
+            refit: None,
+            own_stars: vec![0, 1, 2, 3],
+            quad4: [0, 1, 2, 3],
+            path: SearchPath::Spiral,
+            recentered: false,
+        };
+        let mut rt = RungTrace::new(0, 0, 0.0, 0);
+        let first = verify_trials(&ctx, vec![trial], &mut rt).unwrap();
+        assert_eq!(rt.verifies[0].seed_inliers, 4, "the seed matches its four bright stars");
+        let held = ctx.held.lock().unwrap().len();
+        let mut pass = PassTrace::new(true);
+        let second = second_look(&ctx, &mut pass).unwrap();
+        // The failure's class and the scale retry read this count: the first look's stays.
+        assert!(pass.rungs.iter().flat_map(|r| &r.verifies).all(|v| v.seed_inliers == 4));
+        assert_eq!(stats.hypotheses(), 1, "a second look is not a new hypothesis");
+        (first, held, second)
+    }
+
+    /// Place `k` of 36, spread over the frame off any regular grid.
+    fn faint_place(k: usize) -> (f64, f64) {
+        let k = k as f64;
+        (50.0 + (k * 0.618_034).fract() * 1500.0, 50.0 + (k * 0.754_878).fract() * 1500.0)
+    }
+
+    #[test]
+    fn a_right_seed_with_four_matches_is_decided_on_the_deeper_list() {
+        let faint: Vec<_> = (0..36).map(faint_place).collect();
+        let (first, held, second) = looks(&faint);
+        assert!(first.is_none(), "four matches cannot be refitted, and the search goes on");
+        assert_eq!(held, 1);
+        let sol = second.expect("the frame's 36 fainter stars confirm the seed");
+        assert!(sol.matched_stars >= 36, "matched {}", sol.matched_stars);
+        assert!(sol.log10_odds > crate::verify::ACCEPT_LOG10_ODDS);
+        assert!(sol.rms_residual_px < 0.1, "refitted: the seed's 0.3 px are gone, {}", sol.rms_residual_px);
+    }
+
+    #[test]
+    fn a_chance_seed_with_four_matches_is_refused_by_the_decision() {
+        // The same four bright stars, and 36 detections where the catalog has none.
+        let faint: Vec<_> = (0..36).map(faint_place).map(|(x, y)| (y, 1600.0 - x)).collect();
+        let (first, held, second) = looks(&faint);
+        assert!(first.is_none());
+        assert_eq!(held, 1);
+        assert!(second.is_none(), "odds {:?}", second.map(|s| s.log10_odds));
     }
 }

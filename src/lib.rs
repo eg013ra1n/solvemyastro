@@ -262,7 +262,9 @@ pub struct SolveConfig {
     /// Fewest linear inliers (`final_inliers`: verification stars within the
     /// tolerance of a detection on the refit linear WCS, counted per catalog
     /// star, so two catalog stars may share one detection) for a candidate to
-    /// reach the decision. It is not a floor on
+    /// reach the decision when it is found. One with fewer is kept: when the
+    /// search ends with nothing, it is refitted and decided on a list deep
+    /// enough for the frame, whatever its count was. It is not a floor on
     /// [`SolveSolution::matched_stars`], which counts one-to-one on the final
     /// WCS; the acceptance gate (`accept`) judges that count. Default 6.
     pub min_final_inliers: usize,

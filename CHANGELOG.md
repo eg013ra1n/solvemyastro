@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A right place on the sky is no longer dropped because only 4 or 5 stars matched at
+  first. In a narrow field the short list of bright catalog stars can leave a handful of
+  them in the frame, too few to refit the match, and the search threw such a place away
+  before the decision that tells a real match from a chance one. Now, when a search ends
+  with nothing, those places are looked at once more against a deeper list, refitted and
+  decided by the same odds (10^9 to 1) as any other. A frame that solves without this
+  solves as before, to the last digit.
+
 ### Changed
 
 - A frame that cannot be used is refused at once. When the file cannot be read, has
