@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file is read and its stars are found once, whatever the number of retries. The retry
   on every detection is left out when it would match the same stars as the first
   search.
+- A search of the whole sky with a scale hint ends where the search without any hint
+  does: the field sizes finer than the hint stop at the first one at or below 0.57°.
+  They reached 0.15° before, which only a search around a position can afford. The
+  hint's own field size is always searched, however narrow. A frame narrower than
+  0.57° whose position is unknown or wrong, and whose scale hint is also too coarse, is
+  no longer found this way.
+- The second, density-balanced pass of a search skips the places where the first pass
+  already tried the same stars.
 
 ## [0.4.2] — 2026-12-27
 

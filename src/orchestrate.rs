@@ -94,17 +94,17 @@ use crate::{
 
 /// Blind autoFOV top rung. With [`CONE_OVERSIZE`] its cone radius is 9.5°.
 const FOV_MAX_DEG: f64 = 14.25;
-/// Blind autoFOV bottom rung floor. With [`CONE_OVERSIZE`] its cone radius is
-/// 0.38°.
+/// Bottom of a whole-sky ladder: the last rung is the first at or below it.
+/// With [`CONE_OVERSIZE`] its cone radius is 0.38°.
 const FOV_MIN_DEG: f64 = 0.57;
 /// After a quad-index search found nothing, spiral rungs this wide or wider
 /// still run even inside the indexes' range: a full-sky pass over them is a
 /// few thousand cells, and wide lenses are where index hypotheses fail.
 const SPIRAL_WIDE_RUNG_DEG: f64 = 6.0;
-/// Floor of a hinted ladder. Lower than [`FOV_MIN_DEG`] because a hint pins
-/// the search to a small sky region: long-focus frames (0.3° at 4000 mm)
-/// need a cone near their own size, and only a blind ladder would pay for
-/// fine rungs over the whole sky.
+/// Floor of a ladder around a position. Lower than [`FOV_MIN_DEG`] because a
+/// position pins the search to a small sky region: long-focus frames (0.3° at
+/// 4000 mm) need a cone near their own size. Over the whole sky the cells of
+/// a rung grow as 1/FOV², so there the ladder ends where the blind one does.
 const HINTED_FOV_MIN_DEG: f64 = 0.15;
 /// Per-rung divisor.
 const FOV_DIV: f64 = 1.5;
@@ -192,14 +192,21 @@ fn fov_rungs(long_px: usize, hints: &SolveHints) -> Vec<FovRung> {
             // The hinted scale is the most likely rung, so the first-verify
             // early-exit fires on it immediately instead of after several
             // dense wrong-scale spirals (the finest rungs have the most cells).
+            //
+            // Without a position every rung covers the whole sky. The rungs
+            // finer than the hint then stop at the blind ladder's end, by its
+            // own rule (the first rung at or below FOV_MIN_DEG is the last).
+            // The hint's own rung always runs.
+            let whole_sky = hints.ra.is_none() || hints.dec.is_none();
             let mut rungs = Vec::new();
             rungs.push(mk(fov.clamp(HINTED_FOV_MIN_DEG, FOV_MAX_DEG)));
             let mut up = fov;
             let mut down = fov;
             for _ in 0..4 {
+                let past_blind_end = whole_sky && down <= FOV_MIN_DEG;
                 down /= FOV_DIV;
                 up *= FOV_DIV;
-                if down >= HINTED_FOV_MIN_DEG {
+                if down >= HINTED_FOV_MIN_DEG && !past_blind_end {
                     rungs.push(mk(down));
                 }
                 if up <= FOV_MAX_DEG {
@@ -1919,8 +1926,18 @@ fn run_search(
                     // density-balanced right away, as the fallback pass would:
                     // an unbalanced pool there cannot match, and waiting for
                     // the fallback means first walking every other rung.
-                    let balance =
-                        balance || catalog_in_frame(stars.len(), image_center) < image_pts.len();
+                    let sparse =
+                        catalog_in_frame(stars.len(), image_center) < image_pts.len();
+                    if balance && sparse {
+                        // The primary pass balanced this cell already, with the
+                        // same stars and the same seed, and nothing it gave was
+                        // accepted; the bar never falls. The same trial again
+                        // cannot end otherwise.
+                        ct.stop = CellStop::SameAsPrimary;
+                        cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                        return None;
+                    }
+                    let balance = balance || sparse;
                     let pool_cap = if balance {
                         MAX_CAT_STARS
                     } else {
@@ -3110,6 +3127,30 @@ mod orchestrate_unit_tests {
             max_scale / min_scale >= 3.0,
             "scale range must span ≥3×; got {min_scale:.3}..{max_scale:.3}\"/px"
         );
+    }
+
+    #[test]
+    fn fov_rungs_over_the_whole_sky_end_where_the_blind_ladder_does() {
+        // 9576 px at 0.3957"/px: a 1.05° field.
+        let scale_only = SolveHints { pixel_scale_arcsec: Some(0.3957), ..Default::default() };
+        let around = SolveHints { ra: Some(85.4), dec: Some(-2.5), ..scale_only };
+        let fovs = |h: &SolveHints, px| -> Vec<f64> {
+            fov_rungs(px, h).iter().map(|r| r.fov_deg).collect()
+        };
+        let (sky, near) = (fovs(&scale_only, 9576), fovs(&around, 9576));
+        // Around a position the ladder is unchanged, down to 0.21°.
+        assert_eq!(near.len(), 9);
+        assert!(near.iter().any(|&f| f < 0.22));
+        // Over the whole sky the same rungs in the same order, less those past the first at or
+        // below FOV_MIN_DEG.
+        assert_eq!(sky.iter().filter(|&&f| f <= FOV_MIN_DEG).count(), 1);
+        let kept: Vec<f64> = near.iter().copied().filter(|&f| f > 0.32).collect();
+        assert_eq!(sky, kept);
+        // A field narrower than the blind ladder's end keeps its own rung and the wider ones.
+        let narrow = fovs(&scale_only, 2700);
+        assert!((narrow[0] - 0.3957 * 2700.0 / 3600.0).abs() < 1e-9);
+        assert!(narrow.iter().all(|&f| f >= narrow[0]));
+        assert_eq!(narrow.len(), 5);
     }
 
     #[test]

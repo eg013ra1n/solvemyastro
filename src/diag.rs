@@ -157,6 +157,8 @@ pub enum CellStop {
     AffineFailed,
     ScaleSanityFailed,
     SeedEmitted,
+    /// The balanced pass skipped the cell: the primary pass had balanced it.
+    SameAsPrimary,
 }
 
 impl CellStop {
@@ -169,6 +171,7 @@ impl CellStop {
             Self::AffineFailed => "affine_failed",
             Self::ScaleSanityFailed => "scale_sanity_failed",
             Self::SeedEmitted => "seed_emitted",
+            Self::SameAsPrimary => "same_as_primary",
         }
     }
 }
