@@ -77,7 +77,7 @@ use rand_xoshiro::Xoshiro256StarStar;
 
 use crate::{
     index::QuadIndex,
-    diag::{CellStop, CellTrace, KnownTruth, PassTrace, RungTrace, SearchPath, SeedInfo, SolveTrace, TraceOutcome, VerifyTrace, known_truth_for},
+    diag::{debug_enabled, CellStop, CellTotals, CellTrace, KnownTruth, PassTrace, RungTrace, SearchPath, SeedInfo, SolveTrace, TraceOutcome, VerifyTrace, known_truth_for},
     math::great_circle_deg,
     nn::PointGrid,
     project::project_catalog,
@@ -1871,7 +1871,19 @@ fn run_search(
         // Early-exit flag: set once ANY trial passes verification.
         // Workers in subsequent chunks check it at cell start.
         let any_verified = AtomicBool::new(false);
-        let cells_mutex: Mutex<Vec<CellTrace>> = Mutex::new(Vec::with_capacity(cells.len()));
+        // Sums always, the cells themselves only for the verbose dump: a rung
+        // over the whole sky can have millions.
+        let keep_cells = debug_enabled();
+        let cells_seen: Mutex<(CellTotals, Vec<CellTrace>)> = Mutex::default();
+        // Guarded data is diagnostics-only; recovering a poisoned lock here is
+        // strictly better than cascading panics across the rayon pool.
+        let record = |ct: CellTrace| {
+            let mut seen = cells_seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.0.add(&ct);
+            if keep_cells {
+                seen.1.push(ct);
+            }
+        };
 
         // Iterate the spiral in chunks. Each chunk does the par_iter +
         // verify pair; on the first verified solve we return immediately.
@@ -1907,10 +1919,7 @@ fn run_search(
                         Ok(s) => s,
                         Err(_) => {
                             ct.stop = CellStop::ConeTooSparse;
-                            // Guarded data is diagnostics-only (CellTrace pushes for
-                            // reporting); recovering a poisoned lock here is strictly
-                            // better than cascading panics across the rayon pool.
-                            cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                            record(ct);
                             return None;
                         }
                     };
@@ -1919,7 +1928,7 @@ fn run_search(
                     ct.cat_raw = stars.len();
                     if stars.len() < 4 {
                         ct.stop = CellStop::ConeTooSparse;
-                        cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                        record(ct);
                         return None;
                     }
                     // A cell whose catalog is sparser than the detections is
@@ -1934,7 +1943,7 @@ fn run_search(
                         // accepted; the bar never falls. The same trial again
                         // cannot end otherwise.
                         ct.stop = CellStop::SameAsPrimary;
-                        cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                        record(ct);
                         return None;
                     }
                     let balance = balance || sparse;
@@ -1980,7 +1989,7 @@ fn run_search(
                         &mut ct,
                         cell_seed,
                     );
-                    cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                    record(ct);
                     trial
                 })
                 .collect();
@@ -2032,7 +2041,7 @@ fn run_search(
         // Either every chunk failed to verify or we broke out due to
         // any_verified being set externally. Snapshot trace counts and
         // push the rung before moving on.
-        rt.cells = cells_mutex.into_inner().unwrap();
+        (rt.totals, rt.cells) = cells_seen.into_inner().unwrap_or_else(|e| e.into_inner());
         rt.candidates_emitted = total_candidates_in_rung;
         pass_trace.rungs.push(rt);
     } // end rung loop

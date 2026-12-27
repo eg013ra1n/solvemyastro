@@ -108,6 +108,10 @@ pub struct RungTrace {
     pub total: usize,
     pub fov_deg: f64,
     pub n_cells: usize,
+    /// Sums over the rung's cells, always kept.
+    pub totals: CellTotals,
+    /// Every cell, kept only with `SOLVEMYASTRO_DEBUG=1`: a rung over the whole
+    /// sky can have millions.
     pub cells: Vec<CellTrace>,
     pub candidates_emitted: usize,
     pub verifies: Vec<VerifyTrace>,
@@ -118,11 +122,48 @@ impl RungTrace {
     pub fn new(idx: usize, total: usize, fov_deg: f64, n_cells: usize) -> Self {
         Self {
             idx, total, fov_deg, n_cells,
-            cells: Vec::with_capacity(n_cells),
+            totals: CellTotals::default(),
+            cells: Vec::new(),
             candidates_emitted: 0,
             verifies: Vec::new(),
             best_inliers_seen: 0,
         }
+    }
+}
+
+/// What the summary and the classification need of a rung's cells. The sums and
+/// `with_data` count the cells whose cone held stars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellTotals {
+    pub with_data: usize,
+    pub cat_raw: usize,
+    pub cat_after_cap: usize,
+    pub cat_quads: usize,
+    pub match_raw: usize,
+    pub match_filtered: usize,
+    /// Some cell had at least 3 filtered matches.
+    pub any_match: bool,
+    /// Some cell produced a seed.
+    pub any_seed: bool,
+}
+
+impl CellTotals {
+    /// Adds one cell.
+    pub fn add(&mut self, c: &CellTrace) {
+        self.any_match |= c.match_filtered >= 3;
+        self.any_seed |= c.seed.is_some();
+        if c.cat_raw > 0 {
+            self.with_data += 1;
+            self.cat_raw += c.cat_raw;
+            self.cat_after_cap += c.cat_after_cap;
+            self.cat_quads += c.cat_quads;
+            self.match_raw += c.match_raw;
+            self.match_filtered += c.match_filtered;
+        }
+    }
+
+    fn avg(&self, sum: usize) -> usize {
+        sum.checked_div(self.with_data).unwrap_or(0)
     }
 }
 
@@ -439,10 +480,8 @@ impl SolveTrace {
         for p in &self.passes {
             for r in &p.rungs {
                 if r.candidates_emitted > 0 { any_candidate = true; }
-                for c in &r.cells {
-                    if c.match_filtered >= 3 { any_match = true; }
-                    if c.seed.is_some() { any_affine = true; }
-                }
+                any_match |= r.totals.any_match;
+                any_affine |= r.totals.any_seed;
                 all_verifies.extend(r.verifies.iter());
             }
         }
@@ -554,12 +593,12 @@ impl fmt::Display for SolveTrace {
         for p in &self.passes {
             writeln!(f, "  pass={}", if p.balance { "fallback(balance)" } else { "primary" })?;
             for r in &p.rungs {
-                let n_cells_with_data: Vec<&CellTrace> = r.cells.iter().filter(|c| c.cat_raw > 0).collect();
-                let cat_avg = avg(n_cells_with_data.iter().map(|c| c.cat_raw));
-                let cap_avg = avg(n_cells_with_data.iter().map(|c| c.cat_after_cap));
-                let quads_avg = avg(n_cells_with_data.iter().map(|c| c.cat_quads));
-                let mraw_avg = avg(n_cells_with_data.iter().map(|c| c.match_raw));
-                let mfilt_avg = avg(n_cells_with_data.iter().map(|c| c.match_filtered));
+                let t = &r.totals;
+                let cat_avg = t.avg(t.cat_raw);
+                let cap_avg = t.avg(t.cat_after_cap);
+                let quads_avg = t.avg(t.cat_quads);
+                let mraw_avg = t.avg(t.match_raw);
+                let mfilt_avg = t.avg(t.match_filtered);
                 let verified_pass = r.verifies.iter().filter(|v| v.accepted).count();
                 let verified_total = r.verifies.len();
                 writeln!(
@@ -567,7 +606,7 @@ impl fmt::Display for SolveTrace {
                     "    rung {:>2}/{:<2} fov={:>6.2}° cells={}/{:<2} \
                      cat_avg={:>4} cap_avg={:>4} cat_quads_avg={:>4} \
                      match[raw/filt]={:>3}/{:<3} cand={} verified={}/{} best_inl={}",
-                    r.idx, r.total, r.fov_deg, n_cells_with_data.len(), r.n_cells,
+                    r.idx, r.total, r.fov_deg, t.with_data, r.n_cells,
                     cat_avg, cap_avg, quads_avg, mraw_avg, mfilt_avg,
                     r.candidates_emitted, verified_pass, verified_total, r.best_inliers_seen,
                 )?;
@@ -658,11 +697,6 @@ impl fmt::Display for SolveTrace {
     }
 }
 
-fn avg<I: IntoIterator<Item = usize>>(iter: I) -> usize {
-    let v: Vec<usize> = iter.into_iter().collect();
-    if v.is_empty() { 0 } else { v.iter().sum::<usize>() / v.len() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +760,23 @@ mod tests {
             outcome: TraceOutcome::Failed("no".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn totals_average_the_cells_that_held_stars() {
+        let mut t = CellTotals::default();
+        assert_eq!(t.avg(t.cat_raw), 0);
+        t.add(&CellTrace { stop: CellStop::ConeTooSparse, ..Default::default() });
+        t.add(&CellTrace { cat_raw: 10, cat_after_cap: 8, match_filtered: 2, ..Default::default() });
+        assert!(!t.any_match && !t.any_seed);
+        t.add(&CellTrace { cat_raw: 21, cat_after_cap: 8, match_filtered: 3, ..Default::default() });
+        assert_eq!((t.with_data, t.avg(t.cat_raw), t.avg(t.cat_after_cap)), (2, 15, 8));
+        assert!(t.any_match);
+        // A rung whose matches gave no seed is named from the totals alone.
+        let mut trace = trace_with(Vec::new());
+        assert_eq!(trace.classify(), FailureClass::MatchStarved);
+        trace.passes[0].rungs[0].totals = t;
+        assert_eq!(trace.classify(), FailureClass::AffineNeverFit);
     }
 
     #[test]

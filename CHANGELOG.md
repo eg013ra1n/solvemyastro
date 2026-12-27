@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer found this way.
 - The second, density-balanced pass of a search skips the places where the first pass
   already tried the same stars.
+- The trace of a search keeps sums for each field size (`diag::RungTrace::totals`)
+  instead of a record for every place it tried. `RungTrace::cells` is filled only with
+  `SOLVEMYASTRO_DEBUG=1`.
 
 ## [0.4.2] — 2026-12-27
 
