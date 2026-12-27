@@ -453,7 +453,12 @@ fn b2_bounds(hints: &SolveHints, cfg: &SolveConfig) -> Option<(f64, f64)> {
 /// 1. the same search on every detection, elongated ones included, for a frame
 ///    whose stars trail alike;
 /// 2. the scale-recovery steps of [`SolveConfig::scale_fallback_enabled`];
-/// 3. a search of the whole sky with the scale hint kept.
+/// 3. a search of the whole sky with the scale hint kept. It covers the hint's
+///    field of view, up to 5 times wider and up to 5 times finer, the finer ones
+///    no further than about 0.57° (the end of a search without hints).
+///
+/// None follows a refusal that no hint can change: an unreadable file, too few
+/// stars, streaks.
 ///
 /// The last step still trusts the scale hint: when both hints may be wrong, leave
 /// them out. The retries take from seconds to minutes; a caller that must not
