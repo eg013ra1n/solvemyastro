@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A frame that cannot be used is refused at once. When the file cannot be read, has
   too few stars or holds only streaks, no hint can change that, yet the retries of a
   solve with a position read the file and looked for its stars again, twice. Now the
-  file is read and its stars are found once, whatever the number of retries. The retry
-  on every detection is left out when it would match the same stars as the first
-  search.
+  stars are found before the first search and kept for every retry. (With
+  `centroid_refinement = Auto`, a frame whose refined positions are not good enough is
+  still read a second time, as before.) The retry on every detection is left out when it
+  would match the same stars as the first search.
 - A search of the whole sky with a scale hint ends where the search without any hint
   does: the field sizes finer than the hint stop at the first one at or below 0.57°.
   They reached 0.15° before, which only a search around a position can afford. The
