@@ -5,6 +5,17 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- A frame that cannot be used is refused at once. When the file cannot be read, has
+  too few stars or holds only streaks, no hint can change that, yet the retries of a
+  solve with a position read the file and looked for its stars again, twice. Now the
+  file is read and its stars are found once, whatever the number of retries. The retry
+  on every detection is left out when it would match the same stars as the first
+  search.
+
 ## [0.4.2] — 2026-12-27
 
 Frames whose stars trail alike now solve, and the documentation was rewritten.

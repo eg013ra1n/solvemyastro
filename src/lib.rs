@@ -528,8 +528,17 @@ fn solve_with_index_stats(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     stats: &orchestrate::SolveStats,
 ) -> Result<SolveSolution> {
+    // The file is read and its stars are found once, for every step below. No
+    // hint changes them, so a refusal here (unreadable, too few stars, streaks)
+    // is the answer.
+    let det = orchestrate::Detected::read(image, cfg)?;
+    let round = orchestrate::PoolStars::select(&det, select::Pool::Round)?;
+    let search = |stars: &orchestrate::PoolStars, hints: &SolveHints, scale_bounds| {
+        orchestrate::solve_inner(&det, stars, hints, caches, indexes, cfg, cancel, scale_bounds, stats)
+    };
+
     // Step A — hinted (or blind) solve.
-    let result = orchestrate::solve_with_stats(image, hints, caches, indexes, cfg, cancel, stats);
+    let result = search(&round, hints, None);
     if result.is_ok() {
         return result;
     }
@@ -542,16 +551,18 @@ fn solve_with_index_stats(
     // Step A once more, on every detection: a frame's own trail is common to
     // its stars and moves none against the others, so its elongated stars match
     // the catalog as round ones do, and the shape cut may have dropped most of
-    // them. Around a position only, and only after a search that found nothing:
-    // a frame refused before the search (its detections are streaks) stays
-    // refused. Before the steps below, which take tens of seconds and more.
+    // them. Around a position only, and only after a search that found nothing.
+    // When the cut dropped none, it would be the same search again. Before the
+    // steps below, which take tens of seconds and more.
     let searched = result.as_ref().err().is_some_and(|e| e.is::<SolveFailure>());
     if searched && hints.ra.is_some() && hints.dec.is_some() && !cancelled() {
-        tracing::warn!("hinted solve failed — retrying on every detection, the elongated ones among them");
-        if let Ok(sol) = orchestrate::solve_inner(
-            image, hints, caches, indexes, cfg, cancel, None, select::Pool::All, stats,
-        ) {
-            return Ok(sol);
+        if let Ok(all) = orchestrate::PoolStars::select(&det, select::Pool::All) {
+            if !all.same_stars(&round) {
+                tracing::warn!("hinted solve failed — retrying on every detection, the elongated ones among them");
+                if let Ok(sol) = search(&all, hints, None) {
+                    return Ok(sol);
+                }
+            }
         }
     }
 
@@ -575,9 +586,7 @@ fn solve_with_index_stats(
                 fov_deg: None,
                 ..*hints
             };
-            if let Ok(sol) =
-                orchestrate::solve_with_stats(image, &b1_hints, caches, indexes, cfg, cancel, stats)
-            {
+            if let Ok(sol) = search(&round, &b1_hints, None) {
                 return Ok(sol);
             }
         }
@@ -595,9 +604,7 @@ fn solve_with_index_stats(
                     fov_deg: None,
                     ..*hints
                 };
-                if let Ok(sol) =
-                    orchestrate::solve_inner(image, &sweep_hints, caches, indexes, cfg, cancel, Some((lo, hi)), select::Pool::Round, stats)
-                {
+                if let Ok(sol) = search(&round, &sweep_hints, Some((lo, hi))) {
                     return Ok(sol);
                 }
             }
@@ -610,9 +617,7 @@ fn solve_with_index_stats(
             "hinted solve failed — retrying with the position prior cleared (blind position, scale kept)"
         );
         let blind_hints = SolveHints { ra: None, dec: None, ..*hints };
-        if let Ok(sol) =
-            orchestrate::solve_with_stats(image, &blind_hints, caches, indexes, cfg, cancel, stats)
-        {
+        if let Ok(sol) = search(&round, &blind_hints, None) {
             return Ok(sol);
         }
     }

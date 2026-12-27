@@ -15,7 +15,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -1177,20 +1177,9 @@ pub fn solve(
     cfg: &SolveConfig,
     cancel: Option<&AtomicBool>,
 ) -> Result<SolveSolution> {
-    solve_with_stats(image, hints, caches, indexes, cfg, cancel, &SolveStats::new())
-}
-
-/// [`solve`] counting into `stats`, which several steps of one solve share.
-pub(crate) fn solve_with_stats(
-    image: &Path,
-    hints: &SolveHints,
-    caches: &crate::Caches<'_>,
-    indexes: &[&QuadIndex],
-    cfg: &SolveConfig,
-    cancel: Option<&AtomicBool>,
-    stats: &SolveStats,
-) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, None, Pool::Round, stats)
+    let det = Detected::read(image, cfg)?;
+    let stars = PoolStars::select(&det, Pool::Round)?;
+    solve_inner(&det, &stars, hints, caches, indexes, cfg, cancel, None, &SolveStats::new())
 }
 
 /// Solve with the search confined to `scale_bounds = (lo, hi)` arcsec/px:
@@ -1208,22 +1197,216 @@ pub fn solve_bounded(
     cancel: Option<&AtomicBool>,
     scale_bounds: (f64, f64),
 ) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, Some(scale_bounds), Pool::Round, &SolveStats::new())
+    let det = Detected::read(image, cfg)?;
+    let stars = PoolStars::select(&det, Pool::Round)?;
+    solve_inner(&det, &stars, hints, caches, indexes, cfg, cancel, Some(scale_bounds), &SolveStats::new())
 }
 
-/// Internal entry: `scale_bounds = Some((lo_arcsec, hi_arcsec))` drives a
-/// bounded FOV ladder (B2); `None` uses the hint-derived/blind ladder. `pool`
-/// says which detections are matched. Every return that holds the solve's trace
-/// first hands it to `stats`.
+/// The frame's detections, read from the file once and shared by every step of
+/// a solve: no hint changes them.
+pub(crate) struct Detected {
+    frame_name: String,
+    result: astroimage::FastAnalysisResult,
+    psf_fwhm_px: Option<f64>,
+    /// True only when the PSF fit ran and the field gate accepted it: then the
+    /// stars' σ and refined positions are meaningful.
+    refinement_accepted: bool,
+    /// Time spent reading and detecting; every search counts it as its own.
+    took: Duration,
+}
+
+impl Detected {
+    /// Reads `image` and detects its stars. An error here is final: the file
+    /// cannot be read, or it holds fewer than 4 stars.
+    pub(crate) fn read(image: &Path, cfg: &SolveConfig) -> Result<Self> {
+        let t0 = Instant::now();
+        let frame_name = image
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        // 1. Detect stars.
+        //
+        // When centroid_refinement is Auto, run the Moffat LM refinement pass
+        // inside rustafits. After detection, the global fallback gate in
+        // `crate::refine` checks whether the field is amenable to PSF fitting
+        // (FWHM ≥ 1.5 px, median SNR ≥ 10). If the gate fires, we re-run
+        // detection without refinement to recover byte-identical pass-1 positions.
+        // The gate fires rarely (only undersampled or very faint fields).
+        //
+        // Phase 2: when refinement is accepted, `refinement_accepted = true` and
+        // we thread the per-star σ values (sx, sy) into `star_sigmas` alongside
+        // `image_pts` so the precise SIP path can use inverse-variance weights.
+        let use_refine = cfg.centroid_refinement == crate::CentroidRefinement::Auto;
+
+        // `refinement_accepted` is set to `true` only when the Auto path runs AND
+        // the global field gate accepts the PSF fits.  In all other cases the σ
+        // values in `FastStar` are 0.0 (pass-1 centroids) and we use None.
+        let (result, psf_fwhm_px, refinement_accepted) = if use_refine {
+            let r = astroimage::ImageAnalyzer::new()
+                .with_detection_sigma(5.0)
+                .with_max_stars(600)
+                .with_centroid_refine(true)
+                .detect_fast(image)
+                .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
+
+            let (decision, median_fwhm) = crate::refine::evaluate_refinement(&r.stars);
+            match decision {
+                crate::refine::RefineDecision::Accept => {
+                    tracing::debug!(frame = %frame_name, median_fwhm_px = median_fwhm, "PSF refinement accepted");
+                    (r, Some(median_fwhm), true)
+                }
+                crate::refine::RefineDecision::Revert { reason } => {
+                    tracing::warn!(frame = %frame_name, reason = ?reason, "PSF refinement reverted — re-detecting without refine");
+                    // Re-run without refinement to get clean pass-1 positions.
+                    let r2 = astroimage::ImageAnalyzer::new()
+                        .with_detection_sigma(5.0)
+                        .with_max_stars(600)
+                        .detect_fast(image)
+                        .map_err(|e| anyhow::anyhow!("detect_fast (pass-1 fallback) failed: {e}"))?;
+                    (r2, None, false)
+                }
+            }
+        } else {
+            let r = astroimage::ImageAnalyzer::new()
+                .with_detection_sigma(5.0)
+                .with_max_stars(600)
+                .detect_fast(image)
+                .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
+            (r, None, false)
+        };
+
+        let total_detected = result.stars.len();
+        if total_detected < 4 {
+            anyhow::bail!("too few stars detected ({total_detected}, need ≥4)");
+        }
+        Ok(Self { frame_name, result, psf_fwhm_px, refinement_accepted, took: t0.elapsed() })
+    }
+}
+
+/// The detections one search matches, and the quads made of them.
+pub(crate) struct PoolStars {
+    /// Positions, SNR-ranked descending.
+    image_pts: Vec<(f64, f64)>,
+    star_sigmas: Option<Vec<(f64, f64)>>,
+    image_pts_raw: Option<Vec<(f64, f64)>>,
+    group_size: usize,
+    image_quads: Vec<Quad>,
+}
+
+impl PoolStars {
+    /// Selects the stars of `pool` and builds their quads. An error here is
+    /// final for the pool: too few stars, or streaks.
+    pub(crate) fn select(det: &Detected, pool: Pool) -> Result<Self> {
+        let Detected { frame_name, result, refinement_accepted, .. } = det;
+        let total_detected = result.stars.len();
+
+        // 2. Select quad pool: SNR > 10, SNR-ranked descending, cap at 600.
+        //
+        // Fast path: `select_pool` — positions only, byte-identical to all
+        // prior solver behaviour.
+        //
+        // Precise path (refinement_accepted): also build the σ slice from
+        // `select_pool_with_raw`.  The two functions apply the SAME SNR gate
+        // and ranking so the returned slices are always the same length / order.
+        let t_select = Instant::now();
+        let image_pts = select_pool(&result.stars, 600, pool);
+        let n = image_pts.len();
+        tracing::debug!(
+            stage = "select",
+            frame = %frame_name,
+            duration_ms = t_select.elapsed().as_millis() as u64,
+            count = n,
+            total_detected,
+            "solve stage timing"
+        );
+        if n < 4 {
+            anyhow::bail!("too few stars after selection ({n}, need ≥4)");
+        }
+        // A frame the shape cut nearly emptied has no stars to offer, only
+        // streaks — and the handful that survive are the least-bad fragments,
+        // not catalogue positions. Refuse now rather than walk the FOV ladder
+        // (twice, counting the density-balanced retry) to arrive at the same
+        // answer minutes later. Measured: frames whose stars are trails lose
+        // 98-99 % of their detections here, healthy ones 0-13 %, and even a
+        // hard DSLR frame only 60 %.
+        if looks_trailed(total_detected, n) {
+            let dropped = total_detected - n;
+            anyhow::bail!(
+                "stars are trailed: {dropped} of {total_detected} detections are streaks, \
+                 leaving {n} usable"
+            );
+        }
+        // σ slice + pass-1 raw positions: built only when refinement was accepted
+        // so the sx/sy/raw_x/raw_y values are meaningful (PSF-fitted).
+        // None otherwise → uniform weights + no raw comparison in the final fit.
+        //
+        // Phase 4: `image_pts_raw_storage` holds the pass-1 (intensity-weighted)
+        // centroids aligned 1:1 with `image_pts`.  Used by the compare-and-keep-
+        // better guard in the SIP final-fit stage.
+        let (star_sigmas_storage, image_pts_raw_storage): (
+            Option<Vec<(f64, f64)>>,
+            Option<Vec<(f64, f64)>>,
+        ) = if *refinement_accepted {
+            let with_raw = select_pool_with_raw(&result.stars, 600, pool);
+            let sigmas: Vec<(f64, f64)> = with_raw
+                .iter()
+                .map(|&(_, _, _, _, sx, sy)| (sx, sy))
+                .collect();
+            let raw_pts: Vec<(f64, f64)> = with_raw
+                .iter()
+                .map(|&(_, _, rx, ry, _, _)| (rx, ry))
+                .collect();
+            (Some(sigmas), Some(raw_pts))
+        } else {
+            (None, None)
+        };
+
+        // 3. Build image quads once.
+        let group_size = group_size_for(n);
+        let t_quad_build = Instant::now();
+        let image_quads = build_quads(&image_pts, n, group_size);
+        tracing::debug!(
+            stage = "quad_build",
+            pool = "image",
+            frame = %frame_name,
+            duration_ms = t_quad_build.elapsed().as_millis() as u64,
+            count = image_quads.len(),
+            group_size,
+            "solve stage timing"
+        );
+        if image_quads.len() < 3 {
+            anyhow::bail!("too few image quads ({}, need ≥3)", image_quads.len());
+        }
+        Ok(Self {
+            image_pts,
+            star_sigmas: star_sigmas_storage,
+            image_pts_raw: image_pts_raw_storage,
+            group_size,
+            image_quads,
+        })
+    }
+
+    /// The same stars in the same order: a search over either finds the same.
+    pub(crate) fn same_stars(&self, other: &Self) -> bool {
+        self.image_pts == other.image_pts
+    }
+}
+
+/// Internal entry: one search over `stars`. `scale_bounds = Some((lo_arcsec,
+/// hi_arcsec))` drives a bounded FOV ladder (B2); `None` uses the
+/// hint-derived/blind ladder. Every return that holds the solve's trace first
+/// hands it to `stats`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_inner(
-    image: &Path,
+    det: &Detected,
+    stars: &PoolStars,
     hints: &SolveHints,
     caches: &crate::Caches<'_>,
     indexes: &[&QuadIndex],
     cfg: &SolveConfig,
     cancel: Option<&AtomicBool>,
     scale_bounds: Option<(f64, f64)>,
-    pool: Pool,
     stats: &SolveStats,
 ) -> Result<SolveSolution> {
     // A representative cache for the incidental catalog-epoch read below; the
@@ -1235,151 +1418,20 @@ pub(crate) fn solve_inner(
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Caches::Layered with no layers"))?,
     };
-    let t0 = Instant::now();
+    // The search's clock includes the reading and detecting done for it.
+    let now = Instant::now();
+    let t0 = now.checked_sub(det.took).unwrap_or(now);
     let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
-    let frame_name = image
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    // 1. Detect stars.
-    //
-    // When centroid_refinement is Auto, run the Moffat LM refinement pass
-    // inside rustafits. After detection, the global fallback gate in
-    // `crate::refine` checks whether the field is amenable to PSF fitting
-    // (FWHM ≥ 1.5 px, median SNR ≥ 10). If the gate fires, we re-run
-    // detection without refinement to recover byte-identical pass-1 positions.
-    // The gate fires rarely (only undersampled or very faint fields).
-    //
-    // Phase 2: when refinement is accepted, `refinement_accepted = true` and
-    // we thread the per-star σ values (sx, sy) into `star_sigmas` alongside
-    // `image_pts` so the precise SIP path can use inverse-variance weights.
-    let use_refine = cfg.centroid_refinement == crate::CentroidRefinement::Auto;
-
-    // `refinement_accepted` is set to `true` only when the Auto path runs AND
-    // the global field gate accepts the PSF fits.  In all other cases the σ
-    // values in `FastStar` are 0.0 (pass-1 centroids) and we use None.
-    let (result, psf_fwhm_px, refinement_accepted) = if use_refine {
-        let r = astroimage::ImageAnalyzer::new()
-            .with_detection_sigma(5.0)
-            .with_max_stars(600)
-            .with_centroid_refine(true)
-            .detect_fast(image)
-            .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
-
-        let (decision, median_fwhm) = crate::refine::evaluate_refinement(&r.stars);
-        match decision {
-            crate::refine::RefineDecision::Accept => {
-                tracing::debug!(frame = %frame_name, median_fwhm_px = median_fwhm, "PSF refinement accepted");
-                (r, Some(median_fwhm), true)
-            }
-            crate::refine::RefineDecision::Revert { reason } => {
-                tracing::warn!(frame = %frame_name, reason = ?reason, "PSF refinement reverted — re-detecting without refine");
-                // Re-run without refinement to get clean pass-1 positions.
-                let r2 = astroimage::ImageAnalyzer::new()
-                    .with_detection_sigma(5.0)
-                    .with_max_stars(600)
-                    .detect_fast(image)
-                    .map_err(|e| anyhow::anyhow!("detect_fast (pass-1 fallback) failed: {e}"))?;
-                (r2, None, false)
-            }
-        }
-    } else {
-        let r = astroimage::ImageAnalyzer::new()
-            .with_detection_sigma(5.0)
-            .with_max_stars(600)
-            .detect_fast(image)
-            .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
-        (r, None, false)
-    };
-
+    let Detected { frame_name, result, psf_fwhm_px, .. } = det;
+    let psf_fwhm_px = *psf_fwhm_px;
+    let PoolStars { image_pts, star_sigmas, image_pts_raw, group_size, image_quads } = stars;
+    let group_size = *group_size;
+    let n = image_pts.len();
     let width = result.width as f64;
     let height = result.height as f64;
-    let long_px = (result.width.max(result.height)) as usize;
+    let long_px = result.width.max(result.height);
     let image_center = ((width - 1.0) * 0.5, (height - 1.0) * 0.5);
     let total_detected = result.stars.len();
-
-    if total_detected < 4 {
-        anyhow::bail!("too few stars detected ({total_detected}, need ≥4)");
-    }
-
-    // 2. Select quad pool: SNR > 10, SNR-ranked descending, cap at 600.
-    //
-    // Fast path: `select_pool` — positions only, byte-identical to all
-    // prior solver behaviour.
-    //
-    // Precise path (refinement_accepted): also build the σ slice from
-    // `select_pool_with_raw`.  The two functions apply the SAME SNR gate
-    // and ranking so the returned slices are always the same length / order.
-    let t_select = Instant::now();
-    let image_pts = select_pool(&result.stars, 600, pool);
-    let n = image_pts.len();
-    tracing::debug!(
-        stage = "select",
-        frame = %frame_name,
-        duration_ms = t_select.elapsed().as_millis() as u64,
-        count = n,
-        total_detected,
-        "solve stage timing"
-    );
-    if n < 4 {
-        anyhow::bail!("too few stars after selection ({n}, need ≥4)");
-    }
-    // A frame the shape cut nearly emptied has no stars to offer, only
-    // streaks — and the handful that survive are the least-bad fragments,
-    // not catalogue positions. Refuse now rather than walk the FOV ladder
-    // (twice, counting the density-balanced retry) to arrive at the same
-    // answer minutes later. Measured: frames whose stars are trails lose
-    // 98-99 % of their detections here, healthy ones 0-13 %, and even a
-    // hard DSLR frame only 60 %.
-    if looks_trailed(total_detected, n) {
-        let dropped = total_detected - n;
-        anyhow::bail!(
-            "stars are trailed: {dropped} of {total_detected} detections are streaks, \
-             leaving {n} usable"
-        );
-    }
-    // σ slice + pass-1 raw positions: built only when refinement was accepted
-    // so the sx/sy/raw_x/raw_y values are meaningful (PSF-fitted).
-    // None otherwise → uniform weights + no raw comparison in the final fit.
-    //
-    // Phase 4: `image_pts_raw_storage` holds the pass-1 (intensity-weighted)
-    // centroids aligned 1:1 with `image_pts`.  Used by the compare-and-keep-
-    // better guard in the SIP final-fit stage.
-    let (star_sigmas_storage, image_pts_raw_storage): (
-        Option<Vec<(f64, f64)>>,
-        Option<Vec<(f64, f64)>>,
-    ) = if refinement_accepted {
-        let with_raw = select_pool_with_raw(&result.stars, 600, pool);
-        let sigmas: Vec<(f64, f64)> = with_raw
-            .iter()
-            .map(|&(_, _, _, _, sx, sy)| (sx, sy))
-            .collect();
-        let raw_pts: Vec<(f64, f64)> = with_raw
-            .iter()
-            .map(|&(_, _, rx, ry, _, _)| (rx, ry))
-            .collect();
-        (Some(sigmas), Some(raw_pts))
-    } else {
-        (None, None)
-    };
-
-    // 3. Build image quads once.
-    let group_size = group_size_for(n);
-    let t_quad_build = Instant::now();
-    let image_quads = build_quads(&image_pts, n, group_size);
-    tracing::debug!(
-        stage = "quad_build",
-        pool = "image",
-        frame = %frame_name,
-        duration_ms = t_quad_build.elapsed().as_millis() as u64,
-        count = image_quads.len(),
-        group_size,
-        "solve stage timing"
-    );
-    if image_quads.len() < 3 {
-        anyhow::bail!("too few image quads ({}, need ≥3)", image_quads.len());
-    }
     let min_quads = minimum_quads(n);
 
     // Catalog epoch: assume current Gaia (2016.0); observation epoch from hints or now.
@@ -1453,10 +1505,10 @@ pub(crate) fn solve_inner(
         outcome: TraceOutcome::Pending,
         total_ms: 0,
     };
-    let truth = known_truth_for(&frame_name);
+    let truth = known_truth_for(frame_name);
     let mut ctx = SearchCtx {
-        image_pts: &image_pts,
-        image_quads: &image_quads,
+        image_pts,
+        image_quads,
         group_size,
         min_quads,
         image_center,
@@ -1474,9 +1526,9 @@ pub(crate) fn solve_inner(
         cancel,
         timing: &timing,
         truth,
-        frame_name: &frame_name,
-        star_sigmas: star_sigmas_storage.as_deref(),
-        image_pts_raw: image_pts_raw_storage.as_deref(),
+        frame_name,
+        star_sigmas: star_sigmas.as_deref(),
+        image_pts_raw: image_pts_raw.as_deref(),
         stats,
     };
     // Quad-index search first when the hints leave position or scale open:
@@ -1562,7 +1614,7 @@ pub(crate) fn solve_inner(
             trace.total_ms = t0.elapsed().as_millis() as u64;
             stats.absorb(&trace);
             if cfg.print_timing {
-                timing.log_stage_timings(t0.elapsed(), &frame_name);
+                timing.log_stage_timings(t0.elapsed(), frame_name);
             }
             tracing::info!(
                 frame = %frame_name,
@@ -1606,7 +1658,7 @@ pub(crate) fn solve_inner(
             trace.total_ms = t0.elapsed().as_millis() as u64;
             stats.absorb(&trace);
             if cfg.print_timing {
-                timing.log_stage_timings(t0.elapsed(), &frame_name);
+                timing.log_stage_timings(t0.elapsed(), frame_name);
             }
             tracing::info!(
                 frame = %frame_name,
@@ -1623,7 +1675,7 @@ pub(crate) fn solve_inner(
         Ok(None) => {}
     }
     if cfg.print_timing {
-        timing.log_stage_timings(t0.elapsed(), &frame_name);
+        timing.log_stage_timings(t0.elapsed(), frame_name);
     }
     let class = trace.classify();
     let msg = match crate::diag::strongest_refusal(trace.all_verifies()) {
