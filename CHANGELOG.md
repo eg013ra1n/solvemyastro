@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SolveConfig::whole_sky_without_index`, `true` by default. Set to `false`, a solve that is
+  given no quad index searches around the position hint only and does not walk the whole sky.
+
 ### Fixed
 
 - A right place on the sky is no longer dropped because only 4 or 5 stars matched at
@@ -19,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- With a quad index, a frame with a wrong position is found sooner. When the search around the
+  position finds nothing, on every detection too, the index is now asked next, over the whole sky
+  and from a fifth of the scale hint to five times it; it used to come after the retries at other
+  scales. Those run only for a field narrower than the index serves. A frame whose scale hint is more
+  than 5 times too coarse, up to 8 times, is no longer found around its position when an index is
+  given. `solve`, and `solve_with_index` with no index, search as before.
+- After an index that found nothing, the sky is searched at field sizes of 6° and wider only when
+  the scale hint gives a field that wide, or there is no scale hint. On a frame of 2.6° these sizes
+  took half the time and 2.5 GB of memory.
 - With the next rustafits release the stars are measured about their own centres, so every solution moves a little, mostly by
   a small part of a pixel, and fits its stars better: the median residual of 441 frames went from 0.24 to 0.16 px. A few
   frames whose distortion fit went wrong in one corner now get it right.

@@ -98,8 +98,9 @@ const FOV_MAX_DEG: f64 = 14.25;
 /// With [`CONE_OVERSIZE`] its cone radius is 0.38°.
 const FOV_MIN_DEG: f64 = 0.57;
 /// After a quad-index search found nothing, spiral rungs this wide or wider
-/// still run even inside the indexes' range: a full-sky pass over them is a
-/// few thousand cells, and wide lenses are where index hypotheses fail.
+/// still run even inside the indexes' range, for a frame that may be that wide
+/// itself (its hinted field is, or no scale is known): wide lenses are where
+/// index hypotheses fail.
 const SPIRAL_WIDE_RUNG_DEG: f64 = 6.0;
 /// Floor of a ladder around a position. Lower than [`FOV_MIN_DEG`] because a
 /// position pins the search to a small sky region: long-focus frames (0.3° at
@@ -170,51 +171,70 @@ struct FovRung {
     scale_arcsec: f64,
 }
 
-fn fov_rungs(long_px: usize, hints: &SolveHints) -> Vec<FovRung> {
-    let hint_scale = hints.pixel_scale_arcsec.or_else(|| {
-        hints.fov_deg.map(|fov| fov * 3600.0 / long_px.max(1) as f64)
-    });
+/// The scale the hints give, arcsec/px: the pixel scale, else the one of the
+/// field of view. `None` when neither is given or it is no scale at all.
+fn hinted_scale(long_px: usize, hints: &SolveHints) -> Option<f64> {
+    hints
+        .pixel_scale_arcsec
+        .or_else(|| hints.fov_deg.map(|fov| fov * 3600.0 / long_px.max(1) as f64))
+        .filter(|s| s.is_finite() && *s > 0.0)
+}
 
+/// The narrowest field of view (degrees) the indexes serve together.
+pub(crate) fn narrowest_served_deg(indexes: &[&QuadIndex]) -> f64 {
+    indexes.iter().map(|ix| ix.min_fov_deg()).fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the spiral still looks at a rung of `fov_deg` after the indexes,
+/// which serve fields from `served_deg` up, found nothing. They would find it
+/// empty again, at a cost growing as 1/FOV² (minutes for a frame nothing can
+/// solve). What is left: the widest rungs, for a frame that may be that wide,
+/// and around a position the rungs finer than the indexes reach; over the
+/// whole sky those take minutes each.
+fn spiral_after_index(fov_deg: f64, served_deg: f64, hinted_fov: Option<f64>, has_position: bool) -> bool {
+    let wide = |fov: f64| fov >= SPIRAL_WIDE_RUNG_DEG;
+    (wide(fov_deg) && hinted_fov.is_none_or(wide)) || (has_position && fov_deg < served_deg)
+}
+
+fn fov_rungs(long_px: usize, hints: &SolveHints) -> Vec<FovRung> {
     let mk = |fov: f64| FovRung {
         fov_deg: fov,
         scale_arcsec: fov * 3600.0 / long_px.max(1) as f64,
     };
 
-    if let Some(s) = hint_scale {
-        if s.is_finite() && s > 0.0 {
-            let fov = s * long_px.max(1) as f64 / 3600.0;
-            // Ladder centred on the hint, expanding outward in FOV_DIV steps.
-            // Try up to 4 steps in each direction (covers 1.5^4 ≈ 5× scale range),
-            // clamped to [HINTED_FOV_MIN_DEG, FOV_MAX_DEG].
-            // This handles stacked/drizzled images where the stored FOCALLEN or CDELT1
-            // may differ from the actual per-pixel scale by 2–4×.
-            // Centre-first, expanding outward (centre, ÷1.5, ×1.5, ÷1.5², …).
-            // The hinted scale is the most likely rung, so the first-verify
-            // early-exit fires on it immediately instead of after several
-            // dense wrong-scale spirals (the finest rungs have the most cells).
-            //
-            // Without a position every rung covers the whole sky. The rungs
-            // finer than the hint then stop at the blind ladder's end, by its
-            // own rule (the first rung at or below FOV_MIN_DEG is the last).
-            // The hint's own rung always runs.
-            let whole_sky = hints.ra.is_none() || hints.dec.is_none();
-            let mut rungs = Vec::new();
-            rungs.push(mk(fov.clamp(HINTED_FOV_MIN_DEG, FOV_MAX_DEG)));
-            let mut up = fov;
-            let mut down = fov;
-            for _ in 0..4 {
-                let past_blind_end = whole_sky && down <= FOV_MIN_DEG;
-                down /= FOV_DIV;
-                up *= FOV_DIV;
-                if down >= HINTED_FOV_MIN_DEG && !past_blind_end {
-                    rungs.push(mk(down));
-                }
-                if up <= FOV_MAX_DEG {
-                    rungs.push(mk(up));
-                }
+    if let Some(s) = hinted_scale(long_px, hints) {
+        let fov = s * long_px.max(1) as f64 / 3600.0;
+        // Ladder centred on the hint, expanding outward in FOV_DIV steps.
+        // Try up to 4 steps in each direction (covers 1.5^4 ≈ 5× scale range),
+        // clamped to [HINTED_FOV_MIN_DEG, FOV_MAX_DEG].
+        // This handles stacked/drizzled images where the stored FOCALLEN or CDELT1
+        // may differ from the actual per-pixel scale by 2–4×.
+        // Centre-first, expanding outward (centre, ÷1.5, ×1.5, ÷1.5², …).
+        // The hinted scale is the most likely rung, so the first-verify
+        // early-exit fires on it immediately instead of after several
+        // dense wrong-scale spirals (the finest rungs have the most cells).
+        //
+        // Without a position every rung covers the whole sky. The rungs
+        // finer than the hint then stop at the blind ladder's end, by its
+        // own rule (the first rung at or below FOV_MIN_DEG is the last).
+        // The hint's own rung always runs.
+        let whole_sky = hints.ra.is_none() || hints.dec.is_none();
+        let mut rungs = Vec::new();
+        rungs.push(mk(fov.clamp(HINTED_FOV_MIN_DEG, FOV_MAX_DEG)));
+        let mut up = fov;
+        let mut down = fov;
+        for _ in 0..4 {
+            let past_blind_end = whole_sky && down <= FOV_MIN_DEG;
+            down /= FOV_DIV;
+            up *= FOV_DIV;
+            if down >= HINTED_FOV_MIN_DEG && !past_blind_end {
+                rungs.push(mk(down));
             }
-            return rungs;
+            if up <= FOV_MAX_DEG {
+                rungs.push(mk(up));
+            }
         }
+        return rungs;
     }
     // Blind: push-then-check so first rung ≤ fov_min is still tried.
     let mut rungs = Vec::new();
@@ -1309,6 +1329,15 @@ impl Detected {
         }
         Ok(Self { frame_name, result, psf_fwhm_px, refinement_accepted, took: t0.elapsed() })
     }
+
+    fn long_px(&self) -> usize {
+        self.result.width.max(self.result.height)
+    }
+
+    /// The field of view the hints give the frame along its longer side, degrees.
+    pub(crate) fn hinted_fov_deg(&self, hints: &SolveHints) -> Option<f64> {
+        hinted_scale(self.long_px(), hints).map(|s| s * self.long_px() as f64 / 3600.0)
+    }
 }
 
 /// The detections one search matches, and the quads made of them.
@@ -1456,7 +1485,7 @@ pub(crate) fn solve_inner(
     let n = image_pts.len();
     let width = result.width as f64;
     let height = result.height as f64;
-    let long_px = result.width.max(result.height);
+    let long_px = det.long_px();
     let image_center = ((width - 1.0) * 0.5, (height - 1.0) * 0.5);
     let total_detected = result.stars.len();
     let min_quads = minimum_quads(n);
@@ -1480,6 +1509,16 @@ pub(crate) fn solve_inner(
         _ => None,
     };
     let search_radius = hints.search_radius_deg.unwrap_or(DEFAULT_HINTED_RADIUS_DEG);
+    if center.is_none() && indexes.is_empty() && !cfg.whole_sky_without_index {
+        return Err(anyhow::Error::new(crate::diag::SolveFailure {
+            class: crate::diag::FailureClass::Unclassified,
+            best_attempt: None,
+            message: "no position to search around, and no quad index to search the whole sky with".to_string(),
+            hypotheses_verified: stats.hypotheses(),
+            prefilter_passed: stats.prefilter_passed(),
+            verifies: stats.verifies_snapshot(),
+        }));
+    }
 
     tracing::info!(
         frame = %frame_name,
@@ -1596,20 +1635,12 @@ pub(crate) fn solve_inner(
                 return Ok(sol);
             }
             Ok(None) => {
-                // Where the indexes cover the field size, the spiral would
-                // re-search what they just found empty, at a cost growing as
-                // 1/FOV² (minutes for a frame nothing can solve). It keeps
-                // the widest rungs, which are cheap and where lens distortion
-                // can defeat the index's 4-star hypotheses, and — around a
-                // position hint only — the rungs finer than the indexes
-                // reach: over the whole sky those take minutes each.
-                let covered = indexes.iter().map(|ix| ix.min_fov_deg()).fold(f64::INFINITY, f64::min);
+                let covered = narrowest_served_deg(indexes);
+                let hinted_fov = det.hinted_fov_deg(hints);
                 spiral_rungs = rungs
                     .iter()
                     .copied()
-                    .filter(|r| {
-                        r.fov_deg >= SPIRAL_WIDE_RUNG_DEG || (has_position && r.fov_deg < covered)
-                    })
+                    .filter(|r| spiral_after_index(r.fov_deg, covered, hinted_fov, has_position))
                     .collect();
                 ctx.rungs = &spiral_rungs;
                 tracing::warn!(
@@ -2107,11 +2138,7 @@ fn run_index_search(
 ) -> Result<Option<SolveSolution>> {
     // Plausible scale: the B2 band, else the hint ±5× (the FOV ladder's
     // reach), else anything physical.
-    let hint_scale = hints
-        .pixel_scale_arcsec
-        .or_else(|| hints.fov_deg.map(|f| f * 3600.0 / ctx.long_px.max(1) as f64))
-        .filter(|s| s.is_finite() && *s > 0.0);
-    let (scale_lo, scale_hi) = match (scale_bounds, hint_scale) {
+    let (scale_lo, scale_hi) = match (scale_bounds, hinted_scale(ctx.long_px, hints)) {
         (Some(b), _) => b,
         (None, Some(s)) => (s / 5.0, s * 5.0),
         (None, None) => (0.1, 120.0),
@@ -3312,6 +3339,35 @@ mod orchestrate_unit_tests {
         assert!((narrow[0] - 0.3957 * 2700.0 / 3600.0).abs() < 1e-9);
         assert!(narrow.iter().all(|&f| f >= narrow[0]));
         assert_eq!(narrow.len(), 5);
+    }
+
+    #[test]
+    fn after_an_empty_index_the_spiral_keeps_what_the_indexes_do_not_serve() {
+        let served = 0.648;
+        // The widest rungs: for a field hinted that wide, or of unknown size.
+        for position in [false, true] {
+            assert!(spiral_after_index(9.0, served, None, position));
+            assert!(spiral_after_index(9.0, served, Some(6.0), position));
+            assert!(!spiral_after_index(9.0, served, Some(2.6), position));
+            assert!(!spiral_after_index(4.0, served, None, position));
+            assert!(!spiral_after_index(served, served, None, position));
+        }
+        // The rungs finer than the indexes reach: around a position only.
+        assert!(spiral_after_index(0.5, served, Some(0.5), true));
+        assert!(spiral_after_index(0.5, served, None, true));
+        assert!(!spiral_after_index(0.5, served, Some(0.5), false));
+    }
+
+    #[test]
+    fn the_hinted_scale_is_the_pixel_scale_or_the_field_over_the_frame() {
+        let scale = |pixel_scale_arcsec, fov_deg| {
+            hinted_scale(1800, &SolveHints { pixel_scale_arcsec, fov_deg, ..Default::default() })
+        };
+        assert_eq!(scale(Some(1.5), Some(9.0)), Some(1.5));
+        assert_eq!(scale(None, Some(1.0)), Some(2.0));
+        assert_eq!(scale(Some(0.0), None), None);
+        assert_eq!(scale(Some(f64::NAN), None), None);
+        assert_eq!(scale(None, None), None);
     }
 
     #[test]

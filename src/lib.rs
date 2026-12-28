@@ -293,6 +293,11 @@ pub struct SolveConfig {
     pub b2_scale_lo_factor: f64,
     /// Upper end of the scale band, as a factor of the scale hint. Default `2.0`.
     pub b2_scale_hi_factor: f64,
+    /// Without a quad index, search the whole sky place by place, which takes from seconds to
+    /// minutes and gigabytes of memory. Default `true`. When `false`, a solve that is given no index
+    /// looks around the position hint only; without a position, or when nothing is found there, it
+    /// ends with a [`SolveFailure`]. With an index the field changes nothing.
+    pub whole_sky_without_index: bool,
     /// PSF centroid refinement mode for the detection stage.
     ///
     /// Default [`CentroidRefinement::Off`]. Set to [`CentroidRefinement::Auto`]
@@ -331,6 +336,7 @@ impl Default for SolveConfig {
             b1_min_inliers: 2,
             b2_scale_lo_factor: 0.125,
             b2_scale_hi_factor: 2.0,
+            whole_sky_without_index: true,
             centroid_refinement: CentroidRefinement::Off,
             ransac_seed: 0x5F3759DF_5F3759DF,
             register_inlier_tol_arcsec: None,
@@ -494,8 +500,19 @@ pub fn solve(
 /// [`solve`] with quad indexes ([`QuadIndex`], e.g. a base pack and an
 /// optional narrow-field pack). When the hints leave the position or the
 /// scale open (blind, position-only, scale-only), the indexes are searched
-/// before the sky is scanned: their cost does not grow with the sky area or
-/// scale range left to cover. Fully hinted frames solve exactly as with [`solve`].
+/// first: their cost does not grow with the sky area or scale range left to
+/// cover. A frame with both hints is searched around its position first, exactly as with [`solve`].
+///
+/// # Retries
+///
+/// When the search around a position finds nothing, on the round stars and then on every
+/// detection, the indexes are asked, over the whole sky, from the scale hint divided by 5
+/// to the hint multiplied by 5. The scale steps of [`SolveConfig::scale_fallback_enabled`]
+/// follow only for a field of view under the narrowest one the indexes serve
+/// ([`QuadIndex::min_fov_deg`]).
+///
+/// The sky itself is searched after an empty index only at field sizes of 6° and wider, and
+/// only when the hints' own field is that wide or no scale is given.
 pub fn solve_with_index(
     image: &Path,
     hints: &SolveHints,
@@ -554,13 +571,15 @@ fn solve_with_index_stats(
     let cancelled = || cancel
         .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         .unwrap_or(false);
+    let has_index = !indexes.is_empty();
 
     // Step A once more, on every detection: a frame's own trail is common to
     // its stars and moves none against the others, so its elongated stars match
     // the catalog as round ones do, and the shape cut may have dropped most of
     // them. Around a position only, and only after a search that found nothing.
     // When the cut dropped none, it would be the same search again. Before the
-    // steps below, which take tens of seconds and more.
+    // steps below, whose answers rest on the round stars alone: on a trailed frame
+    // those are few, and so is what they match.
     let searched = result.as_ref().err().is_some_and(|e| e.is::<SolveFailure>());
     if searched && hints.ra.is_some() && hints.dec.is_some() && !cancelled() {
         if let Ok(all) = orchestrate::PoolStars::select(&det, select::Pool::All) {
@@ -573,10 +592,36 @@ fn solve_with_index_stats(
         }
     }
 
+    // Step C — the position prior cleared, the scale kept: the whole sky.
+    let whole_sky = || {
+        if !has_position || cancelled() {
+            return None;
+        }
+        tracing::warn!(
+            "hinted solve failed — retrying with the position prior cleared (blind position, scale kept)"
+        );
+        let blind_hints = SolveHints { ra: None, dec: None, ..*hints };
+        search(&round, &blind_hints, None).ok()
+    };
+
+    // An index answers for the whole sky in less time than the scale steps, so with one
+    // step C comes before them.
+    if has_index {
+        if let Some(sol) = whole_sky() {
+            return Ok(sol);
+        }
+    }
+
     // Scale-recovery fallback (B1 harvest, then B2 bounded sweep) — position
     // kept. Only fires after step A failed, so correctly-hinted frames pay
-    // nothing. Each retry must still pass full verification.
-    if cfg.scale_fallback_enabled && has_position && !cancelled() {
+    // nothing. Each retry must still pass full verification. An index has
+    // looked at every scale of a field it serves, or at every scale there is
+    // when none is given.
+    let index_serves = has_index
+        && det
+            .hinted_fov_deg(hints)
+            .is_none_or(|fov| fov >= orchestrate::narrowest_served_deg(indexes));
+    if cfg.scale_fallback_enabled && has_position && !index_serves && !cancelled() {
         // B1 — retry once at the scale recovered from step A's best attempt.
         let harvested = result
             .as_ref()
@@ -618,13 +663,8 @@ fn solve_with_index_stats(
         }
     }
 
-    // Step C — existing degrade-to-blind: clear the position prior, keep scale.
-    if has_position && !cancelled() {
-        tracing::warn!(
-            "hinted solve failed — retrying with the position prior cleared (blind position, scale kept)"
-        );
-        let blind_hints = SolveHints { ra: None, dec: None, ..*hints };
-        if let Ok(sol) = search(&round, &blind_hints, None) {
+    if !has_index && cfg.whole_sky_without_index {
+        if let Some(sol) = whole_sky() {
             return Ok(sol);
         }
     }
@@ -664,6 +704,7 @@ mod fallback_config_tests {
     fn scale_fallback_defaults() {
         let c = SolveConfig::default();
         assert!(c.scale_fallback_enabled);
+        assert!(c.whole_sky_without_index);
         assert_eq!(c.b1_min_inliers, 2);
         assert_eq!(c.b2_scale_lo_factor, 0.125);
         assert_eq!(c.b2_scale_hi_factor, 2.0);
