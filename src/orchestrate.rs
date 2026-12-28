@@ -400,7 +400,7 @@ struct TrialResult {
     /// SNR-ordered star list), sorted and without repeats: spiral = every
     /// image star of every filtered quad match; re-fit = that set plus the
     /// re-fit's own matches; index = the hypothesis quad plus, when the
-    /// agreement rule fired, the earlier quad it agreed with.
+    /// agreement rule fired, the other quad of the pair.
     own_stars: Vec<usize>,
     /// The four image stars of the first quad match (spiral) or of the
     /// hypothesis quad (index): the four-star variant's set, read by the
@@ -2126,6 +2126,49 @@ fn run_search(
 /// Index hypotheses verified as they come before agreement is required.
 const INDEX_FREE_VERIFIES: usize = 16;
 
+/// Whether two centres and scales are one place: 2 % of the scale, and of the field `fov_deg` between the centres.
+fn same_place((p, s): ((f64, f64), f64), (c, scale): ((f64, f64), f64), fov_deg: f64) -> bool {
+    (scale / s - 1.0).abs() < 0.02 && great_circle_deg(p.0, p.1, c.0, c.1) < 0.02 * fov_deg
+}
+
+/// The candidate a quad-index match makes.
+fn index_trial(h: &crate::index::Hypothesis) -> TrialResult {
+    let mut own_stars = h.star_idx.to_vec();
+    own_stars.sort_unstable();
+    TrialResult {
+        scale_arcsec: h.wcs.pixel_scale_arcsec(),
+        tangent: h.wcs.crval,
+        wcs: h.wcs.clone(),
+        quad_match_pairs: 4,
+        refit: None,
+        own_stars,
+        quad4: h.star_idx,
+        path: SearchPath::Index,
+        recentered: false,
+    }
+}
+
+/// Takes the first candidate of `pending` that `trial` agrees with, and returns both to verify, the earlier one first:
+/// each is one quad's own fit, and either can be the one the refit starts well from. The stars of both quads are what
+/// the pair was found by, so neither candidate counts them as evidence. With none, `trial` joins `pending`.
+fn take_agreeing(pending: &mut Vec<TrialResult>, mut trial: TrialResult, fov_deg: f64) -> Option<Vec<TrialResult>> {
+    let mirrored = |w: &WcsSolution| w.cd[0][0] * w.cd[1][1] - w.cd[0][1] * w.cd[1][0] < 0.0;
+    let rot = trial.wcs.field_rotation_deg();
+    let agrees = |p: &TrialResult| {
+        mirrored(&p.wcs) == mirrored(&trial.wcs)
+            && same_place((p.tangent, p.scale_arcsec), (trial.tangent, trial.scale_arcsec), fov_deg)
+            && ((rot - p.wcs.field_rotation_deg() + 540.0) % 360.0 - 180.0).abs() < 1.0
+    };
+    let Some(i) = pending.iter().position(agrees) else {
+        pending.push(trial);
+        return None;
+    };
+    let mut earlier = pending.swap_remove(i);
+    earlier.own_stars = union_sorted(&earlier.own_stars, &trial.own_stars);
+    trial.own_stars = earlier.own_stars.clone();
+    Some(vec![earlier, trial])
+}
+
 /// Blind / scale-free search through the quad index. Every hypothesis is
 /// verified as it arrives (same pipeline as the spiral, via
 /// [`verify_trials`]); repeats of an already rejected solution are skipped.
@@ -2151,9 +2194,8 @@ fn run_index_search(
     let is_cancelled = || ctx.cancel.is_some_and(|f| f.load(Ordering::Relaxed));
     let mut rt = RungTrace::new(0, 0, 0.0, 0);
     let mut rejected: Vec<((f64, f64), f64)> = Vec::new();
-    // Unverified hypotheses waiting for a second, agreeing match:
-    // (crval, scale, rotation, mirrored, image quad).
-    let mut pending: Vec<((f64, f64), f64, f64, bool, [usize; 4])> = Vec::new();
+    // Unverified hypotheses waiting for a second, agreeing match.
+    let mut pending: Vec<TrialResult> = Vec::new();
     let mut outcome: Result<Option<SolveSolution>> = Ok(None);
     let mut n_hypotheses = 0usize;
     let mut last_queries = 0usize;
@@ -2169,54 +2211,25 @@ fn run_index_search(
                 return false;
             }
         }
-        let same = |(ra, dec): (f64, f64), s: f64| {
-            (scale / s - 1.0).abs() < 0.02 && great_circle_deg(ra, dec, c.0, c.1) < 0.02 * fov_deg
-        };
-        if rejected.iter().any(|&(p, s)| same(p, s)) {
+        if rejected.iter().any(|&(p, s)| same_place((p, s), (c, scale), fov_deg)) {
             return false;
         }
+        let trial = index_trial(&h);
         // Past the first few, a hypothesis is verified only once a second,
         // independent match agrees with it: chance code matches scatter over
         // the sky, a true field yields many matches with one WCS, and each
         // verification reads catalog cones.
-        let mut own_stars = {
-            let mut q = h.star_idx.to_vec();
-            q.sort_unstable();
-            q
-        };
-        if n_hypotheses >= INDEX_FREE_VERIFIES {
-            let rot = h.wcs.field_rotation_deg();
-            let flip = h.wcs.cd[0][0] * h.wcs.cd[1][1] - h.wcs.cd[0][1] * h.wcs.cd[1][0] < 0.0;
-            let agrees = |&(p, s, r, f, _): &((f64, f64), f64, f64, bool, [usize; 4])| {
-                f == flip && same(p, s) && ((rot - r + 540.0) % 360.0 - 180.0).abs() < 1.0
-            };
-            match pending.iter().position(agrees) {
-                Some(i) => {
-                    let earlier = pending.swap_remove(i).4;
-                    let mut e = earlier.to_vec();
-                    e.sort_unstable();
-                    own_stars = union_sorted(&own_stars, &e);
-                }
-                None => {
-                    pending.push((c, scale, rot, flip, h.star_idx));
-                    return false;
-                }
+        let trials = if n_hypotheses < INDEX_FREE_VERIFIES {
+            vec![trial]
+        } else {
+            match take_agreeing(&mut pending, trial, fov_deg) {
+                Some(pair) => pair,
+                None => return false,
             }
-        }
-        n_hypotheses += 1;
-        let trial = TrialResult {
-            scale_arcsec: scale,
-            tangent: c,
-            wcs: h.wcs,
-            quad_match_pairs: 4,
-            refit: None,
-            own_stars,
-            quad4: h.star_idx,
-            path: SearchPath::Index,
-            recentered: false,
         };
+        n_hypotheses += trials.len();
         let t_v = Instant::now();
-        let verified = verify_trials(ctx, vec![trial], &mut rt);
+        let verified = verify_trials(ctx, trials, &mut rt);
         verify_time += t_v.elapsed();
         match verified {
             Ok(Some(sol)) => {
@@ -3404,6 +3417,36 @@ mod orchestrate_unit_tests {
         let flat: Vec<usize> = spiral_chunks(&cells).flatten().copied().collect();
         assert_eq!(flat, cells);
         assert_eq!(spiral_chunks::<usize>(&[]).count(), 0);
+    }
+
+    #[test]
+    fn two_agreeing_index_matches_are_both_verified_the_earlier_first() {
+        let matched = |ra: f64, scale: f64, star_idx: [usize; 4]| {
+            let d = scale / 3600.0;
+            index_trial(&crate::index::Hypothesis {
+                wcs: WcsSolution {
+                    crpix: (800.0, 800.0),
+                    crval: (ra, 20.0),
+                    cd: [[-d, 0.0], [0.0, d]],
+                    sip_forward: None,
+                    sip_reverse: None,
+                },
+                star_n: 9,
+                queries: 1,
+                star_idx,
+            })
+        };
+        let mut pending = Vec::new();
+        assert!(take_agreeing(&mut pending, matched(150.0, 1.0, [5, 2, 9, 7]), 0.5).is_none());
+        // Another place and another scale agree with nothing.
+        assert!(take_agreeing(&mut pending, matched(151.0, 1.0, [0, 1, 2, 3]), 0.5).is_none());
+        assert!(take_agreeing(&mut pending, matched(150.0, 1.1, [0, 1, 2, 3]), 0.5).is_none());
+        let pair = take_agreeing(&mut pending, matched(150.001, 1.001, [2, 4, 6, 8]), 0.5).expect("they agree");
+        assert_eq!(pair.iter().map(|t| t.tangent.0).collect::<Vec<_>>(), [150.0, 150.001], "each on its own fit");
+        assert_eq!(pair.iter().map(|t| t.quad4).collect::<Vec<_>>(), [[5, 2, 9, 7], [2, 4, 6, 8]]);
+        // The stars of both quads chose the pair, so neither counts them as evidence.
+        assert!(pair.iter().all(|t| t.own_stars == [2, 4, 5, 6, 7, 8, 9]));
+        assert_eq!(pending.len(), 2, "the pair is taken out, the others wait on");
     }
 
     #[test]

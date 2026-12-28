@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with nothing, those places are looked at once more against a deeper list, refitted and
   decided by the same odds (10^9 to 1) as any other. A frame that solves without this
   solves as before, to the last digit.
+- A solution found through a quad index fits its stars where it used to stall. After the
+  first 16 matches the search waits for two that agree, and it then tried only the later
+  one of the two. Now it tries both. On one frame of M 101 that is 51 matched stars with a
+  residual of 0.3 px, not 20 with 4.3 px.
 
 ### Changed
 
