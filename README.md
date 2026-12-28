@@ -115,8 +115,10 @@ What to expect:
 - **One of them, or none**: use the index. Without it the solver scans the sky,
   which takes from seconds to minutes.
 - **A wrong position** is not final. When a search with `--ra` and `--dec` finds
-  nothing, the solver retries by itself: on every detected star, at other scales,
-  then over the whole sky at the scale you gave. The retries can take minutes.
+  nothing, the solver retries by itself, first on every detected star. Then, with an
+  index, it looks over the whole sky, from a fifth of the scale you gave to five times
+  it. Without one it tries other scales and then the whole sky at your scale, which can
+  take minutes.
 - **A wrong scale without a position** gets no retry. If you do not trust a hint,
   leave it out.
 - **Narrow fields**, under about 0.4°, need both position and scale. With one of

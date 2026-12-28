@@ -15,7 +15,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -77,7 +77,7 @@ use rand_xoshiro::Xoshiro256StarStar;
 
 use crate::{
     index::QuadIndex,
-    diag::{CellStop, CellTrace, KnownTruth, PassTrace, RungTrace, SearchPath, SeedInfo, SolveTrace, TraceOutcome, VerifyTrace, known_truth_for},
+    diag::{debug_enabled, CellStop, CellTotals, CellTrace, KnownTruth, PassTrace, RungTrace, SearchPath, SeedInfo, SolveTrace, TraceOutcome, VerifyTrace, known_truth_for},
     math::great_circle_deg,
     nn::PointGrid,
     project::project_catalog,
@@ -94,17 +94,18 @@ use crate::{
 
 /// Blind autoFOV top rung. With [`CONE_OVERSIZE`] its cone radius is 9.5°.
 const FOV_MAX_DEG: f64 = 14.25;
-/// Blind autoFOV bottom rung floor. With [`CONE_OVERSIZE`] its cone radius is
-/// 0.38°.
+/// Bottom of a whole-sky ladder: the last rung is the first at or below it.
+/// With [`CONE_OVERSIZE`] its cone radius is 0.38°.
 const FOV_MIN_DEG: f64 = 0.57;
 /// After a quad-index search found nothing, spiral rungs this wide or wider
-/// still run even inside the indexes' range: a full-sky pass over them is a
-/// few thousand cells, and wide lenses are where index hypotheses fail.
+/// still run even inside the indexes' range, for a frame that may be that wide
+/// itself (its hinted field is, or no scale is known): wide lenses are where
+/// index hypotheses fail.
 const SPIRAL_WIDE_RUNG_DEG: f64 = 6.0;
-/// Floor of a hinted ladder. Lower than [`FOV_MIN_DEG`] because a hint pins
-/// the search to a small sky region: long-focus frames (0.3° at 4000 mm)
-/// need a cone near their own size, and only a blind ladder would pay for
-/// fine rungs over the whole sky.
+/// Floor of a ladder around a position. Lower than [`FOV_MIN_DEG`] because a
+/// position pins the search to a small sky region: long-focus frames (0.3° at
+/// 4000 mm) need a cone near their own size. Over the whole sky the cells of
+/// a rung grow as 1/FOV², so there the ladder ends where the blind one does.
 const HINTED_FOV_MIN_DEG: f64 = 0.15;
 /// Per-rung divisor.
 const FOV_DIV: f64 = 1.5;
@@ -170,44 +171,70 @@ struct FovRung {
     scale_arcsec: f64,
 }
 
-fn fov_rungs(long_px: usize, hints: &SolveHints) -> Vec<FovRung> {
-    let hint_scale = hints.pixel_scale_arcsec.or_else(|| {
-        hints.fov_deg.map(|fov| fov * 3600.0 / long_px.max(1) as f64)
-    });
+/// The scale the hints give, arcsec/px: the pixel scale, else the one of the
+/// field of view. `None` when neither is given or it is no scale at all.
+fn hinted_scale(long_px: usize, hints: &SolveHints) -> Option<f64> {
+    hints
+        .pixel_scale_arcsec
+        .or_else(|| hints.fov_deg.map(|fov| fov * 3600.0 / long_px.max(1) as f64))
+        .filter(|s| s.is_finite() && *s > 0.0)
+}
 
+/// The narrowest field of view (degrees) the indexes serve together.
+pub(crate) fn narrowest_served_deg(indexes: &[&QuadIndex]) -> f64 {
+    indexes.iter().map(|ix| ix.min_fov_deg()).fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the spiral still looks at a rung of `fov_deg` after the indexes,
+/// which serve fields from `served_deg` up, found nothing. They would find it
+/// empty again, at a cost growing as 1/FOV² (minutes for a frame nothing can
+/// solve). What is left: the widest rungs, for a frame that may be that wide,
+/// and around a position the rungs finer than the indexes reach; over the
+/// whole sky those take minutes each.
+fn spiral_after_index(fov_deg: f64, served_deg: f64, hinted_fov: Option<f64>, has_position: bool) -> bool {
+    let wide = |fov: f64| fov >= SPIRAL_WIDE_RUNG_DEG;
+    (wide(fov_deg) && hinted_fov.is_none_or(wide)) || (has_position && fov_deg < served_deg)
+}
+
+fn fov_rungs(long_px: usize, hints: &SolveHints) -> Vec<FovRung> {
     let mk = |fov: f64| FovRung {
         fov_deg: fov,
         scale_arcsec: fov * 3600.0 / long_px.max(1) as f64,
     };
 
-    if let Some(s) = hint_scale {
-        if s.is_finite() && s > 0.0 {
-            let fov = s * long_px.max(1) as f64 / 3600.0;
-            // Ladder centred on the hint, expanding outward in FOV_DIV steps.
-            // Try up to 4 steps in each direction (covers 1.5^4 ≈ 5× scale range),
-            // clamped to [HINTED_FOV_MIN_DEG, FOV_MAX_DEG].
-            // This handles stacked/drizzled images where the stored FOCALLEN or CDELT1
-            // may differ from the actual per-pixel scale by 2–4×.
-            // Centre-first, expanding outward (centre, ÷1.5, ×1.5, ÷1.5², …).
-            // The hinted scale is the most likely rung, so the first-verify
-            // early-exit fires on it immediately instead of after several
-            // dense wrong-scale spirals (the finest rungs have the most cells).
-            let mut rungs = Vec::new();
-            rungs.push(mk(fov.clamp(HINTED_FOV_MIN_DEG, FOV_MAX_DEG)));
-            let mut up = fov;
-            let mut down = fov;
-            for _ in 0..4 {
-                down /= FOV_DIV;
-                up *= FOV_DIV;
-                if down >= HINTED_FOV_MIN_DEG {
-                    rungs.push(mk(down));
-                }
-                if up <= FOV_MAX_DEG {
-                    rungs.push(mk(up));
-                }
+    if let Some(s) = hinted_scale(long_px, hints) {
+        let fov = s * long_px.max(1) as f64 / 3600.0;
+        // Ladder centred on the hint, expanding outward in FOV_DIV steps.
+        // Try up to 4 steps in each direction (covers 1.5^4 ≈ 5× scale range),
+        // clamped to [HINTED_FOV_MIN_DEG, FOV_MAX_DEG].
+        // This handles stacked/drizzled images where the stored FOCALLEN or CDELT1
+        // may differ from the actual per-pixel scale by 2–4×.
+        // Centre-first, expanding outward (centre, ÷1.5, ×1.5, ÷1.5², …).
+        // The hinted scale is the most likely rung, so the first-verify
+        // early-exit fires on it immediately instead of after several
+        // dense wrong-scale spirals (the finest rungs have the most cells).
+        //
+        // Without a position every rung covers the whole sky. The rungs
+        // finer than the hint then stop at the blind ladder's end, by its
+        // own rule (the first rung at or below FOV_MIN_DEG is the last).
+        // The hint's own rung always runs.
+        let whole_sky = hints.ra.is_none() || hints.dec.is_none();
+        let mut rungs = Vec::new();
+        rungs.push(mk(fov.clamp(HINTED_FOV_MIN_DEG, FOV_MAX_DEG)));
+        let mut up = fov;
+        let mut down = fov;
+        for _ in 0..4 {
+            let past_blind_end = whole_sky && down <= FOV_MIN_DEG;
+            down /= FOV_DIV;
+            up *= FOV_DIV;
+            if down >= HINTED_FOV_MIN_DEG && !past_blind_end {
+                rungs.push(mk(down));
             }
-            return rungs;
+            if up <= FOV_MAX_DEG {
+                rungs.push(mk(up));
+            }
         }
+        return rungs;
     }
     // Blind: push-then-check so first rung ≤ fov_min is still tried.
     let mut rungs = Vec::new();
@@ -373,7 +400,7 @@ struct TrialResult {
     /// SNR-ordered star list), sorted and without repeats: spiral = every
     /// image star of every filtered quad match; re-fit = that set plus the
     /// re-fit's own matches; index = the hypothesis quad plus, when the
-    /// agreement rule fired, the earlier quad it agreed with.
+    /// agreement rule fired, the other quad of the pair.
     own_stars: Vec<usize>,
     /// The four image stars of the first quad match (spiral) or of the
     /// hypothesis quad (index): the four-star variant's set, read by the
@@ -400,6 +427,26 @@ fn union_sorted(a: &[usize], b: &[usize]) -> Vec<usize> {
     u.sort_unstable();
     u.dedup();
     u
+}
+
+/// A candidate past the seed pre-filter that matched too few stars of the
+/// ladder's list to be refitted, kept for [`second_look`].
+struct HeldTrial {
+    trial: TrialResult,
+    /// The trace of its first look; the second one carries it on.
+    first_look: VerifyTrace,
+}
+
+/// What a look at a candidate's seed found, the input of [`decide_candidate`].
+struct SeedLook<'a> {
+    /// The verification stars around the seed, from `verify_level` of the ladder.
+    verify_stars: &'a [CatalogStar],
+    verify_level: usize,
+    /// The seed's inliers among them at `tol_px`: predicted and detected pixel.
+    seed_pairs: &'a [((f64, f64), (f64, f64))],
+    tol_px: f64,
+    /// Hypotheses verified in the solve when the look was taken.
+    hypotheses: usize,
 }
 
 /// Counters shared by every search pass and fallback step of one solve:
@@ -1177,20 +1224,9 @@ pub fn solve(
     cfg: &SolveConfig,
     cancel: Option<&AtomicBool>,
 ) -> Result<SolveSolution> {
-    solve_with_stats(image, hints, caches, indexes, cfg, cancel, &SolveStats::new())
-}
-
-/// [`solve`] counting into `stats`, which several steps of one solve share.
-pub(crate) fn solve_with_stats(
-    image: &Path,
-    hints: &SolveHints,
-    caches: &crate::Caches<'_>,
-    indexes: &[&QuadIndex],
-    cfg: &SolveConfig,
-    cancel: Option<&AtomicBool>,
-    stats: &SolveStats,
-) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, None, Pool::Round, stats)
+    let det = Detected::read(image, cfg)?;
+    let stars = PoolStars::select(&det, Pool::Round)?;
+    solve_inner(&det, &stars, hints, caches, indexes, cfg, cancel, None, &SolveStats::new())
 }
 
 /// Solve with the search confined to `scale_bounds = (lo, hi)` arcsec/px:
@@ -1208,22 +1244,225 @@ pub fn solve_bounded(
     cancel: Option<&AtomicBool>,
     scale_bounds: (f64, f64),
 ) -> Result<SolveSolution> {
-    solve_inner(image, hints, caches, indexes, cfg, cancel, Some(scale_bounds), Pool::Round, &SolveStats::new())
+    let det = Detected::read(image, cfg)?;
+    let stars = PoolStars::select(&det, Pool::Round)?;
+    solve_inner(&det, &stars, hints, caches, indexes, cfg, cancel, Some(scale_bounds), &SolveStats::new())
 }
 
-/// Internal entry: `scale_bounds = Some((lo_arcsec, hi_arcsec))` drives a
-/// bounded FOV ladder (B2); `None` uses the hint-derived/blind ladder. `pool`
-/// says which detections are matched. Every return that holds the solve's trace
-/// first hands it to `stats`.
+/// The frame's detections, read from the file once and shared by every step of
+/// a solve: no hint changes them.
+pub(crate) struct Detected {
+    frame_name: String,
+    result: astroimage::FastAnalysisResult,
+    psf_fwhm_px: Option<f64>,
+    /// True only when the PSF fit ran and the field gate accepted it: then the
+    /// stars' σ and refined positions are meaningful.
+    refinement_accepted: bool,
+    /// Time spent reading and detecting; every search counts it as its own.
+    took: Duration,
+}
+
+impl Detected {
+    /// Reads `image` and detects its stars. An error here is final: the file
+    /// cannot be read, or it holds fewer than 4 stars.
+    pub(crate) fn read(image: &Path, cfg: &SolveConfig) -> Result<Self> {
+        let t0 = Instant::now();
+        let frame_name = image
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        // 1. Detect stars.
+        //
+        // When centroid_refinement is Auto, run the Moffat LM refinement pass
+        // inside rustafits. After detection, the global fallback gate in
+        // `crate::refine` checks whether the field is amenable to PSF fitting
+        // (FWHM ≥ 1.5 px, median SNR ≥ 10). If the gate fires, we re-run
+        // detection without refinement to recover byte-identical pass-1 positions.
+        // The gate fires rarely (only undersampled or very faint fields).
+        //
+        // Phase 2: when refinement is accepted, `refinement_accepted = true` and
+        // we thread the per-star σ values (sx, sy) into `star_sigmas` alongside
+        // `image_pts` so the precise SIP path can use inverse-variance weights.
+        let use_refine = cfg.centroid_refinement == crate::CentroidRefinement::Auto;
+
+        // `refinement_accepted` is set to `true` only when the Auto path runs AND
+        // the global field gate accepts the PSF fits.  In all other cases the σ
+        // values in `FastStar` are 0.0 (pass-1 centroids) and we use None.
+        let (result, psf_fwhm_px, refinement_accepted) = if use_refine {
+            let r = astroimage::ImageAnalyzer::new()
+                .with_detection_sigma(5.0)
+                .with_max_stars(600)
+                .with_centroid_refine(true)
+                .detect_fast(image)
+                .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
+
+            let (decision, median_fwhm) = crate::refine::evaluate_refinement(&r.stars);
+            match decision {
+                crate::refine::RefineDecision::Accept => {
+                    tracing::debug!(frame = %frame_name, median_fwhm_px = median_fwhm, "PSF refinement accepted");
+                    (r, Some(median_fwhm), true)
+                }
+                crate::refine::RefineDecision::Revert { reason } => {
+                    tracing::warn!(frame = %frame_name, reason = ?reason, "PSF refinement reverted — re-detecting without refine");
+                    // Re-run without refinement to get clean pass-1 positions.
+                    let r2 = astroimage::ImageAnalyzer::new()
+                        .with_detection_sigma(5.0)
+                        .with_max_stars(600)
+                        .detect_fast(image)
+                        .map_err(|e| anyhow::anyhow!("detect_fast (pass-1 fallback) failed: {e}"))?;
+                    (r2, None, false)
+                }
+            }
+        } else {
+            let r = astroimage::ImageAnalyzer::new()
+                .with_detection_sigma(5.0)
+                .with_max_stars(600)
+                .detect_fast(image)
+                .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
+            (r, None, false)
+        };
+
+        let total_detected = result.stars.len();
+        if total_detected < 4 {
+            anyhow::bail!("too few stars detected ({total_detected}, need ≥4)");
+        }
+        Ok(Self { frame_name, result, psf_fwhm_px, refinement_accepted, took: t0.elapsed() })
+    }
+
+    fn long_px(&self) -> usize {
+        self.result.width.max(self.result.height)
+    }
+
+    /// The field of view the hints give the frame along its longer side, degrees.
+    pub(crate) fn hinted_fov_deg(&self, hints: &SolveHints) -> Option<f64> {
+        hinted_scale(self.long_px(), hints).map(|s| s * self.long_px() as f64 / 3600.0)
+    }
+}
+
+/// The detections one search matches, and the quads made of them.
+pub(crate) struct PoolStars {
+    /// Positions, SNR-ranked descending.
+    image_pts: Vec<(f64, f64)>,
+    star_sigmas: Option<Vec<(f64, f64)>>,
+    image_pts_raw: Option<Vec<(f64, f64)>>,
+    group_size: usize,
+    image_quads: Vec<Quad>,
+}
+
+impl PoolStars {
+    /// Selects the stars of `pool` and builds their quads. An error here is
+    /// final for the pool: too few stars, or streaks.
+    pub(crate) fn select(det: &Detected, pool: Pool) -> Result<Self> {
+        let Detected { frame_name, result, refinement_accepted, .. } = det;
+        let total_detected = result.stars.len();
+
+        // 2. Select quad pool: SNR > 10, SNR-ranked descending, cap at 600.
+        //
+        // Fast path: `select_pool` — positions only, byte-identical to all
+        // prior solver behaviour.
+        //
+        // Precise path (refinement_accepted): also build the σ slice from
+        // `select_pool_with_raw`.  The two functions apply the SAME SNR gate
+        // and ranking so the returned slices are always the same length / order.
+        let t_select = Instant::now();
+        let image_pts = select_pool(&result.stars, 600, pool);
+        let n = image_pts.len();
+        tracing::debug!(
+            stage = "select",
+            frame = %frame_name,
+            duration_ms = t_select.elapsed().as_millis() as u64,
+            count = n,
+            total_detected,
+            "solve stage timing"
+        );
+        if n < 4 {
+            anyhow::bail!("too few stars after selection ({n}, need ≥4)");
+        }
+        // A frame the shape cut nearly emptied has no stars to offer, only
+        // streaks — and the handful that survive are the least-bad fragments,
+        // not catalogue positions. Refuse now rather than walk the FOV ladder
+        // (twice, counting the density-balanced retry) to arrive at the same
+        // answer minutes later. Measured: frames whose stars are trails lose
+        // 98-99 % of their detections here, healthy ones 0-13 %, and even a
+        // hard DSLR frame only 60 %.
+        if looks_trailed(total_detected, n) {
+            let dropped = total_detected - n;
+            anyhow::bail!(
+                "stars are trailed: {dropped} of {total_detected} detections are streaks, \
+                 leaving {n} usable"
+            );
+        }
+        // σ slice + pass-1 raw positions: built only when refinement was accepted
+        // so the sx/sy/raw_x/raw_y values are meaningful (PSF-fitted).
+        // None otherwise → uniform weights + no raw comparison in the final fit.
+        //
+        // Phase 4: `image_pts_raw_storage` holds the pass-1 (intensity-weighted)
+        // centroids aligned 1:1 with `image_pts`.  Used by the compare-and-keep-
+        // better guard in the SIP final-fit stage.
+        let (star_sigmas_storage, image_pts_raw_storage): (
+            Option<Vec<(f64, f64)>>,
+            Option<Vec<(f64, f64)>>,
+        ) = if *refinement_accepted {
+            let with_raw = select_pool_with_raw(&result.stars, 600, pool);
+            let sigmas: Vec<(f64, f64)> = with_raw
+                .iter()
+                .map(|&(_, _, _, _, sx, sy)| (sx, sy))
+                .collect();
+            let raw_pts: Vec<(f64, f64)> = with_raw
+                .iter()
+                .map(|&(_, _, rx, ry, _, _)| (rx, ry))
+                .collect();
+            (Some(sigmas), Some(raw_pts))
+        } else {
+            (None, None)
+        };
+
+        // 3. Build image quads once.
+        let group_size = group_size_for(n);
+        let t_quad_build = Instant::now();
+        let image_quads = build_quads(&image_pts, n, group_size);
+        tracing::debug!(
+            stage = "quad_build",
+            pool = "image",
+            frame = %frame_name,
+            duration_ms = t_quad_build.elapsed().as_millis() as u64,
+            count = image_quads.len(),
+            group_size,
+            "solve stage timing"
+        );
+        if image_quads.len() < 3 {
+            anyhow::bail!("too few image quads ({}, need ≥3)", image_quads.len());
+        }
+        Ok(Self {
+            image_pts,
+            star_sigmas: star_sigmas_storage,
+            image_pts_raw: image_pts_raw_storage,
+            group_size,
+            image_quads,
+        })
+    }
+
+    /// The same stars in the same order: a search over either finds the same.
+    pub(crate) fn same_stars(&self, other: &Self) -> bool {
+        self.image_pts == other.image_pts
+    }
+}
+
+/// Internal entry: one search over `stars`. `scale_bounds = Some((lo_arcsec,
+/// hi_arcsec))` drives a bounded FOV ladder (B2); `None` uses the
+/// hint-derived/blind ladder. Every return that holds the solve's trace first
+/// hands it to `stats`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_inner(
-    image: &Path,
+    det: &Detected,
+    stars: &PoolStars,
     hints: &SolveHints,
     caches: &crate::Caches<'_>,
     indexes: &[&QuadIndex],
     cfg: &SolveConfig,
     cancel: Option<&AtomicBool>,
     scale_bounds: Option<(f64, f64)>,
-    pool: Pool,
     stats: &SolveStats,
 ) -> Result<SolveSolution> {
     // A representative cache for the incidental catalog-epoch read below; the
@@ -1235,151 +1474,20 @@ pub(crate) fn solve_inner(
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Caches::Layered with no layers"))?,
     };
-    let t0 = Instant::now();
+    // The search's clock includes the reading and detecting done for it.
+    let now = Instant::now();
+    let t0 = now.checked_sub(det.took).unwrap_or(now);
     let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
-    let frame_name = image
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    // 1. Detect stars.
-    //
-    // When centroid_refinement is Auto, run the Moffat LM refinement pass
-    // inside rustafits. After detection, the global fallback gate in
-    // `crate::refine` checks whether the field is amenable to PSF fitting
-    // (FWHM ≥ 1.5 px, median SNR ≥ 10). If the gate fires, we re-run
-    // detection without refinement to recover byte-identical pass-1 positions.
-    // The gate fires rarely (only undersampled or very faint fields).
-    //
-    // Phase 2: when refinement is accepted, `refinement_accepted = true` and
-    // we thread the per-star σ values (sx, sy) into `star_sigmas` alongside
-    // `image_pts` so the precise SIP path can use inverse-variance weights.
-    let use_refine = cfg.centroid_refinement == crate::CentroidRefinement::Auto;
-
-    // `refinement_accepted` is set to `true` only when the Auto path runs AND
-    // the global field gate accepts the PSF fits.  In all other cases the σ
-    // values in `FastStar` are 0.0 (pass-1 centroids) and we use None.
-    let (result, psf_fwhm_px, refinement_accepted) = if use_refine {
-        let r = astroimage::ImageAnalyzer::new()
-            .with_detection_sigma(5.0)
-            .with_max_stars(600)
-            .with_centroid_refine(true)
-            .detect_fast(image)
-            .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
-
-        let (decision, median_fwhm) = crate::refine::evaluate_refinement(&r.stars);
-        match decision {
-            crate::refine::RefineDecision::Accept => {
-                tracing::debug!(frame = %frame_name, median_fwhm_px = median_fwhm, "PSF refinement accepted");
-                (r, Some(median_fwhm), true)
-            }
-            crate::refine::RefineDecision::Revert { reason } => {
-                tracing::warn!(frame = %frame_name, reason = ?reason, "PSF refinement reverted — re-detecting without refine");
-                // Re-run without refinement to get clean pass-1 positions.
-                let r2 = astroimage::ImageAnalyzer::new()
-                    .with_detection_sigma(5.0)
-                    .with_max_stars(600)
-                    .detect_fast(image)
-                    .map_err(|e| anyhow::anyhow!("detect_fast (pass-1 fallback) failed: {e}"))?;
-                (r2, None, false)
-            }
-        }
-    } else {
-        let r = astroimage::ImageAnalyzer::new()
-            .with_detection_sigma(5.0)
-            .with_max_stars(600)
-            .detect_fast(image)
-            .map_err(|e| anyhow::anyhow!("detect_fast failed: {e}"))?;
-        (r, None, false)
-    };
-
+    let Detected { frame_name, result, psf_fwhm_px, .. } = det;
+    let psf_fwhm_px = *psf_fwhm_px;
+    let PoolStars { image_pts, star_sigmas, image_pts_raw, group_size, image_quads } = stars;
+    let group_size = *group_size;
+    let n = image_pts.len();
     let width = result.width as f64;
     let height = result.height as f64;
-    let long_px = (result.width.max(result.height)) as usize;
+    let long_px = det.long_px();
     let image_center = ((width - 1.0) * 0.5, (height - 1.0) * 0.5);
     let total_detected = result.stars.len();
-
-    if total_detected < 4 {
-        anyhow::bail!("too few stars detected ({total_detected}, need ≥4)");
-    }
-
-    // 2. Select quad pool: SNR > 10, SNR-ranked descending, cap at 600.
-    //
-    // Fast path: `select_pool` — positions only, byte-identical to all
-    // prior solver behaviour.
-    //
-    // Precise path (refinement_accepted): also build the σ slice from
-    // `select_pool_with_raw`.  The two functions apply the SAME SNR gate
-    // and ranking so the returned slices are always the same length / order.
-    let t_select = Instant::now();
-    let image_pts = select_pool(&result.stars, 600, pool);
-    let n = image_pts.len();
-    tracing::debug!(
-        stage = "select",
-        frame = %frame_name,
-        duration_ms = t_select.elapsed().as_millis() as u64,
-        count = n,
-        total_detected,
-        "solve stage timing"
-    );
-    if n < 4 {
-        anyhow::bail!("too few stars after selection ({n}, need ≥4)");
-    }
-    // A frame the shape cut nearly emptied has no stars to offer, only
-    // streaks — and the handful that survive are the least-bad fragments,
-    // not catalogue positions. Refuse now rather than walk the FOV ladder
-    // (twice, counting the density-balanced retry) to arrive at the same
-    // answer minutes later. Measured: frames whose stars are trails lose
-    // 98-99 % of their detections here, healthy ones 0-13 %, and even a
-    // hard DSLR frame only 60 %.
-    if looks_trailed(total_detected, n) {
-        let dropped = total_detected - n;
-        anyhow::bail!(
-            "stars are trailed: {dropped} of {total_detected} detections are streaks, \
-             leaving {n} usable"
-        );
-    }
-    // σ slice + pass-1 raw positions: built only when refinement was accepted
-    // so the sx/sy/raw_x/raw_y values are meaningful (PSF-fitted).
-    // None otherwise → uniform weights + no raw comparison in the final fit.
-    //
-    // Phase 4: `image_pts_raw_storage` holds the pass-1 (intensity-weighted)
-    // centroids aligned 1:1 with `image_pts`.  Used by the compare-and-keep-
-    // better guard in the SIP final-fit stage.
-    let (star_sigmas_storage, image_pts_raw_storage): (
-        Option<Vec<(f64, f64)>>,
-        Option<Vec<(f64, f64)>>,
-    ) = if refinement_accepted {
-        let with_raw = select_pool_with_raw(&result.stars, 600, pool);
-        let sigmas: Vec<(f64, f64)> = with_raw
-            .iter()
-            .map(|&(_, _, _, _, sx, sy)| (sx, sy))
-            .collect();
-        let raw_pts: Vec<(f64, f64)> = with_raw
-            .iter()
-            .map(|&(_, _, rx, ry, _, _)| (rx, ry))
-            .collect();
-        (Some(sigmas), Some(raw_pts))
-    } else {
-        (None, None)
-    };
-
-    // 3. Build image quads once.
-    let group_size = group_size_for(n);
-    let t_quad_build = Instant::now();
-    let image_quads = build_quads(&image_pts, n, group_size);
-    tracing::debug!(
-        stage = "quad_build",
-        pool = "image",
-        frame = %frame_name,
-        duration_ms = t_quad_build.elapsed().as_millis() as u64,
-        count = image_quads.len(),
-        group_size,
-        "solve stage timing"
-    );
-    if image_quads.len() < 3 {
-        anyhow::bail!("too few image quads ({}, need ≥3)", image_quads.len());
-    }
     let min_quads = minimum_quads(n);
 
     // Catalog epoch: assume current Gaia (2016.0); observation epoch from hints or now.
@@ -1401,6 +1509,16 @@ pub(crate) fn solve_inner(
         _ => None,
     };
     let search_radius = hints.search_radius_deg.unwrap_or(DEFAULT_HINTED_RADIUS_DEG);
+    if center.is_none() && indexes.is_empty() && !cfg.whole_sky_without_index {
+        return Err(anyhow::Error::new(crate::diag::SolveFailure {
+            class: crate::diag::FailureClass::Unclassified,
+            best_attempt: None,
+            message: "no position to search around, and no quad index to search the whole sky with".to_string(),
+            hypotheses_verified: stats.hypotheses(),
+            prefilter_passed: stats.prefilter_passed(),
+            verifies: stats.verifies_snapshot(),
+        }));
+    }
 
     tracing::info!(
         frame = %frame_name,
@@ -1453,10 +1571,10 @@ pub(crate) fn solve_inner(
         outcome: TraceOutcome::Pending,
         total_ms: 0,
     };
-    let truth = known_truth_for(&frame_name);
+    let truth = known_truth_for(frame_name);
     let mut ctx = SearchCtx {
-        image_pts: &image_pts,
-        image_quads: &image_quads,
+        image_pts,
+        image_quads,
         group_size,
         min_quads,
         image_center,
@@ -1474,10 +1592,11 @@ pub(crate) fn solve_inner(
         cancel,
         timing: &timing,
         truth,
-        frame_name: &frame_name,
-        star_sigmas: star_sigmas_storage.as_deref(),
-        image_pts_raw: image_pts_raw_storage.as_deref(),
+        frame_name,
+        star_sigmas: star_sigmas.as_deref(),
+        image_pts_raw: image_pts_raw.as_deref(),
         stats,
+        held: Mutex::new(Vec::new()),
     };
     // Quad-index search first when the hints leave position or scale open:
     // it costs the same anywhere on the sky, where the spiral's cost grows
@@ -1516,20 +1635,12 @@ pub(crate) fn solve_inner(
                 return Ok(sol);
             }
             Ok(None) => {
-                // Where the indexes cover the field size, the spiral would
-                // re-search what they just found empty, at a cost growing as
-                // 1/FOV² (minutes for a frame nothing can solve). It keeps
-                // the widest rungs, which are cheap and where lens distortion
-                // can defeat the index's 4-star hypotheses, and — around a
-                // position hint only — the rungs finer than the indexes
-                // reach: over the whole sky those take minutes each.
-                let covered = indexes.iter().map(|ix| ix.min_fov_deg()).fold(f64::INFINITY, f64::min);
+                let covered = narrowest_served_deg(indexes);
+                let hinted_fov = det.hinted_fov_deg(hints);
                 spiral_rungs = rungs
                     .iter()
                     .copied()
-                    .filter(|r| {
-                        r.fov_deg >= SPIRAL_WIDE_RUNG_DEG || (has_position && r.fov_deg < covered)
-                    })
+                    .filter(|r| spiral_after_index(r.fov_deg, covered, hinted_fov, has_position))
                     .collect();
                 ctx.rungs = &spiral_rungs;
                 tracing::warn!(
@@ -1562,7 +1673,7 @@ pub(crate) fn solve_inner(
             trace.total_ms = t0.elapsed().as_millis() as u64;
             stats.absorb(&trace);
             if cfg.print_timing {
-                timing.log_stage_timings(t0.elapsed(), &frame_name);
+                timing.log_stage_timings(t0.elapsed(), frame_name);
             }
             tracing::info!(
                 frame = %frame_name,
@@ -1587,7 +1698,12 @@ pub(crate) fn solve_inner(
         "primary search found nothing — retrying with density-balanced quad pools"
     );
     let mut fallback_pass = PassTrace::new(true);
-    let fallback_result = run_search(&ctx, true, &mut fallback_pass);
+    // A held candidate is looked at again only when both passes found nothing,
+    // so it never takes the place of one that solves the frame by itself.
+    let fallback_result = match run_search(&ctx, true, &mut fallback_pass) {
+        Ok(None) => second_look(&ctx, &mut fallback_pass),
+        found => found,
+    };
     trace.passes.push(fallback_pass);
     match fallback_result {
         Err(e) => {
@@ -1606,7 +1722,7 @@ pub(crate) fn solve_inner(
             trace.total_ms = t0.elapsed().as_millis() as u64;
             stats.absorb(&trace);
             if cfg.print_timing {
-                timing.log_stage_timings(t0.elapsed(), &frame_name);
+                timing.log_stage_timings(t0.elapsed(), frame_name);
             }
             tracing::info!(
                 frame = %frame_name,
@@ -1623,7 +1739,7 @@ pub(crate) fn solve_inner(
         Ok(None) => {}
     }
     if cfg.print_timing {
-        timing.log_stage_timings(t0.elapsed(), &frame_name);
+        timing.log_stage_timings(t0.elapsed(), frame_name);
     }
     let class = trace.classify();
     let msg = match crate::diag::strongest_refusal(trace.all_verifies()) {
@@ -1755,6 +1871,20 @@ struct SearchCtx<'a> {
     image_pts_raw: Option<&'a [(f64, f64)]>,
     /// Hypothesis count and verify traces shared by every step of the solve.
     stats: &'a SolveStats,
+    /// Candidates of this search waiting for [`second_look`].
+    held: Mutex<Vec<HeldTrial>>,
+}
+
+impl SearchCtx<'_> {
+    /// The reference stars a frame should hold for its verification.
+    fn density_floor(&self) -> usize {
+        (self.image_pts.len() / VERIFY_DENSITY_DIV).clamp(VERIFY_DENSITY_MIN, VERIFY_DENSITY_MAX)
+    }
+
+    /// The magnitude limits of the verification ladder, brightest first.
+    fn verify_levels(&self) -> [f32; 3] {
+        [VERIFY_MAG_LIMIT, VERIFY_MID_MAG_LIMIT, self.cfg.catalog_mag_limit]
+    }
 }
 
 /// One search pass over the autoFOV ladder × square spiral.
@@ -1812,7 +1942,19 @@ fn run_search(
         // Early-exit flag: set once ANY trial passes verification.
         // Workers in subsequent chunks check it at cell start.
         let any_verified = AtomicBool::new(false);
-        let cells_mutex: Mutex<Vec<CellTrace>> = Mutex::new(Vec::with_capacity(cells.len()));
+        // Sums always, the cells themselves only for the verbose dump: a rung
+        // over the whole sky can have millions.
+        let keep_cells = debug_enabled();
+        let cells_seen: Mutex<(CellTotals, Vec<CellTrace>)> = Mutex::default();
+        // Guarded data is diagnostics-only; recovering a poisoned lock here is
+        // strictly better than cascading panics across the rayon pool.
+        let record = |ct: CellTrace| {
+            let mut seen = cells_seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.0.add(&ct);
+            if keep_cells {
+                seen.1.push(ct);
+            }
+        };
 
         // Iterate the spiral in chunks. Each chunk does the par_iter +
         // verify pair; on the first verified solve we return immediately.
@@ -1848,10 +1990,7 @@ fn run_search(
                         Ok(s) => s,
                         Err(_) => {
                             ct.stop = CellStop::ConeTooSparse;
-                            // Guarded data is diagnostics-only (CellTrace pushes for
-                            // reporting); recovering a poisoned lock here is strictly
-                            // better than cascading panics across the rayon pool.
-                            cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                            record(ct);
                             return None;
                         }
                     };
@@ -1860,15 +1999,25 @@ fn run_search(
                     ct.cat_raw = stars.len();
                     if stars.len() < 4 {
                         ct.stop = CellStop::ConeTooSparse;
-                        cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                        record(ct);
                         return None;
                     }
                     // A cell whose catalog is sparser than the detections is
                     // density-balanced right away, as the fallback pass would:
                     // an unbalanced pool there cannot match, and waiting for
                     // the fallback means first walking every other rung.
-                    let balance =
-                        balance || catalog_in_frame(stars.len(), image_center) < image_pts.len();
+                    let sparse =
+                        catalog_in_frame(stars.len(), image_center) < image_pts.len();
+                    if balance && sparse {
+                        // The primary pass balanced this cell already, with the
+                        // same stars and the same seed, and nothing it gave was
+                        // accepted; the bar never falls. The same trial again
+                        // cannot end otherwise.
+                        ct.stop = CellStop::SameAsPrimary;
+                        record(ct);
+                        return None;
+                    }
+                    let balance = balance || sparse;
                     let pool_cap = if balance {
                         MAX_CAT_STARS
                     } else {
@@ -1911,7 +2060,7 @@ fn run_search(
                         &mut ct,
                         cell_seed,
                     );
-                    cells_mutex.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+                    record(ct);
                     trial
                 })
                 .collect();
@@ -1963,7 +2112,7 @@ fn run_search(
         // Either every chunk failed to verify or we broke out due to
         // any_verified being set externally. Snapshot trace counts and
         // push the rung before moving on.
-        rt.cells = cells_mutex.into_inner().unwrap();
+        (rt.totals, rt.cells) = cells_seen.into_inner().unwrap_or_else(|e| e.into_inner());
         rt.candidates_emitted = total_candidates_in_rung;
         pass_trace.rungs.push(rt);
     } // end rung loop
@@ -1977,6 +2126,49 @@ fn run_search(
 /// Index hypotheses verified as they come before agreement is required.
 const INDEX_FREE_VERIFIES: usize = 16;
 
+/// Whether two centres and scales are one place: 2 % of the scale, and of the field `fov_deg` between the centres.
+fn same_place((p, s): ((f64, f64), f64), (c, scale): ((f64, f64), f64), fov_deg: f64) -> bool {
+    (scale / s - 1.0).abs() < 0.02 && great_circle_deg(p.0, p.1, c.0, c.1) < 0.02 * fov_deg
+}
+
+/// The candidate a quad-index match makes.
+fn index_trial(h: &crate::index::Hypothesis) -> TrialResult {
+    let mut own_stars = h.star_idx.to_vec();
+    own_stars.sort_unstable();
+    TrialResult {
+        scale_arcsec: h.wcs.pixel_scale_arcsec(),
+        tangent: h.wcs.crval,
+        wcs: h.wcs.clone(),
+        quad_match_pairs: 4,
+        refit: None,
+        own_stars,
+        quad4: h.star_idx,
+        path: SearchPath::Index,
+        recentered: false,
+    }
+}
+
+/// Takes the first candidate of `pending` that `trial` agrees with, and returns both to verify, the earlier one first:
+/// each is one quad's own fit, and either can be the one the refit starts well from. The stars of both quads are what
+/// the pair was found by, so neither candidate counts them as evidence. With none, `trial` joins `pending`.
+fn take_agreeing(pending: &mut Vec<TrialResult>, mut trial: TrialResult, fov_deg: f64) -> Option<Vec<TrialResult>> {
+    let mirrored = |w: &WcsSolution| w.cd[0][0] * w.cd[1][1] - w.cd[0][1] * w.cd[1][0] < 0.0;
+    let rot = trial.wcs.field_rotation_deg();
+    let agrees = |p: &TrialResult| {
+        mirrored(&p.wcs) == mirrored(&trial.wcs)
+            && same_place((p.tangent, p.scale_arcsec), (trial.tangent, trial.scale_arcsec), fov_deg)
+            && ((rot - p.wcs.field_rotation_deg() + 540.0) % 360.0 - 180.0).abs() < 1.0
+    };
+    let Some(i) = pending.iter().position(agrees) else {
+        pending.push(trial);
+        return None;
+    };
+    let mut earlier = pending.swap_remove(i);
+    earlier.own_stars = union_sorted(&earlier.own_stars, &trial.own_stars);
+    trial.own_stars = earlier.own_stars.clone();
+    Some(vec![earlier, trial])
+}
+
 /// Blind / scale-free search through the quad index. Every hypothesis is
 /// verified as it arrives (same pipeline as the spiral, via
 /// [`verify_trials`]); repeats of an already rejected solution are skipped.
@@ -1989,11 +2181,7 @@ fn run_index_search(
 ) -> Result<Option<SolveSolution>> {
     // Plausible scale: the B2 band, else the hint ±5× (the FOV ladder's
     // reach), else anything physical.
-    let hint_scale = hints
-        .pixel_scale_arcsec
-        .or_else(|| hints.fov_deg.map(|f| f * 3600.0 / ctx.long_px.max(1) as f64))
-        .filter(|s| s.is_finite() && *s > 0.0);
-    let (scale_lo, scale_hi) = match (scale_bounds, hint_scale) {
+    let (scale_lo, scale_hi) = match (scale_bounds, hinted_scale(ctx.long_px, hints)) {
         (Some(b), _) => b,
         (None, Some(s)) => (s / 5.0, s * 5.0),
         (None, None) => (0.1, 120.0),
@@ -2006,9 +2194,8 @@ fn run_index_search(
     let is_cancelled = || ctx.cancel.is_some_and(|f| f.load(Ordering::Relaxed));
     let mut rt = RungTrace::new(0, 0, 0.0, 0);
     let mut rejected: Vec<((f64, f64), f64)> = Vec::new();
-    // Unverified hypotheses waiting for a second, agreeing match:
-    // (crval, scale, rotation, mirrored, image quad).
-    let mut pending: Vec<((f64, f64), f64, f64, bool, [usize; 4])> = Vec::new();
+    // Unverified hypotheses waiting for a second, agreeing match.
+    let mut pending: Vec<TrialResult> = Vec::new();
     let mut outcome: Result<Option<SolveSolution>> = Ok(None);
     let mut n_hypotheses = 0usize;
     let mut last_queries = 0usize;
@@ -2024,54 +2211,25 @@ fn run_index_search(
                 return false;
             }
         }
-        let same = |(ra, dec): (f64, f64), s: f64| {
-            (scale / s - 1.0).abs() < 0.02 && great_circle_deg(ra, dec, c.0, c.1) < 0.02 * fov_deg
-        };
-        if rejected.iter().any(|&(p, s)| same(p, s)) {
+        if rejected.iter().any(|&(p, s)| same_place((p, s), (c, scale), fov_deg)) {
             return false;
         }
+        let trial = index_trial(&h);
         // Past the first few, a hypothesis is verified only once a second,
         // independent match agrees with it: chance code matches scatter over
         // the sky, a true field yields many matches with one WCS, and each
         // verification reads catalog cones.
-        let mut own_stars = {
-            let mut q = h.star_idx.to_vec();
-            q.sort_unstable();
-            q
-        };
-        if n_hypotheses >= INDEX_FREE_VERIFIES {
-            let rot = h.wcs.field_rotation_deg();
-            let flip = h.wcs.cd[0][0] * h.wcs.cd[1][1] - h.wcs.cd[0][1] * h.wcs.cd[1][0] < 0.0;
-            let agrees = |&(p, s, r, f, _): &((f64, f64), f64, f64, bool, [usize; 4])| {
-                f == flip && same(p, s) && ((rot - r + 540.0) % 360.0 - 180.0).abs() < 1.0
-            };
-            match pending.iter().position(agrees) {
-                Some(i) => {
-                    let earlier = pending.swap_remove(i).4;
-                    let mut e = earlier.to_vec();
-                    e.sort_unstable();
-                    own_stars = union_sorted(&own_stars, &e);
-                }
-                None => {
-                    pending.push((c, scale, rot, flip, h.star_idx));
-                    return false;
-                }
+        let trials = if n_hypotheses < INDEX_FREE_VERIFIES {
+            vec![trial]
+        } else {
+            match take_agreeing(&mut pending, trial, fov_deg) {
+                Some(pair) => pair,
+                None => return false,
             }
-        }
-        n_hypotheses += 1;
-        let trial = TrialResult {
-            scale_arcsec: scale,
-            tangent: c,
-            wcs: h.wcs,
-            quad_match_pairs: 4,
-            refit: None,
-            own_stars,
-            quad4: h.star_idx,
-            path: SearchPath::Index,
-            recentered: false,
         };
+        n_hypotheses += trials.len();
         let t_v = Instant::now();
-        let verified = verify_trials(ctx, vec![trial], &mut rt);
+        let verified = verify_trials(ctx, trials, &mut rt);
         verify_time += t_v.elapsed();
         match verified {
             Ok(Some(sol)) => {
@@ -2113,9 +2271,9 @@ fn run_index_search(
     outcome
 }
 
-/// Verify `trials` in order: seed inliers and log-odds, the full-field refit,
-/// SIP, and the decision on the final WCS. The first trial that passes
-/// all of them is returned as the solution; every rejection is recorded in
+/// Verify `trials` in order: seed inliers and log-odds, then
+/// [`decide_candidate`]. The first trial that passes
+/// all of it is returned as the solution; every rejection is recorded in
 /// `rt`. Shared by the spiral search and the quad-index search.
 fn verify_trials(
     ctx: &SearchCtx,
@@ -2128,17 +2286,13 @@ fn verify_trials(
         width,
         height,
         long_px,
-        total_detected,
         cones,
         cfg,
         obs_epoch,
-        t0,
         cancel,
         timing,
         truth,
         frame_name,
-        star_sigmas,
-        image_pts_raw,
         stats,
         ..
     } = ctx;
@@ -2269,9 +2423,8 @@ fn verify_trials(
             // floored at 8) so a healthy density forces continue-to-next-tier.
             // We *always* keep the deepest non-empty result so even if no tier hits
             // the floor we still try verification rather than silently dropping.
-            let density_floor =
-                (image_pts.len() / VERIFY_DENSITY_DIV).clamp(VERIFY_DENSITY_MIN, VERIFY_DENSITY_MAX);
-            let verify_levels = [VERIFY_MAG_LIMIT, VERIFY_MID_MAG_LIMIT, cfg.catalog_mag_limit];
+            let density_floor = ctx.density_floor();
+            let verify_levels = ctx.verify_levels();
             // The ladder level `verify_stars` stopped at (the decision's list starts there).
             let mut verify_level = 0usize;
             let verify_stars = {
@@ -2380,6 +2533,121 @@ fn verify_trials(
 
             stats.count_prefilter_passed();
 
+            let look = SeedLook {
+                verify_stars: &verify_stars,
+                verify_level,
+                seed_pairs: &seed_pairs,
+                tol_px,
+                hypotheses: hypotheses_so_far,
+            };
+            if let Some(sol) = decide_candidate(ctx, trial, &look, v, rt, true) {
+                return Ok(Some(sol));
+            }
+        } // end 'candidates loop
+    Ok(None)
+}
+
+/// The candidates held by [`verify_trials`], in the order they were found, each
+/// against a list deep enough for the frame itself.
+///
+/// The ladder of the first look stops on the stars of its cone, about 2.6 times
+/// the frame's area, so a narrow frame can be left with a handful of them and a
+/// right seed with 4 or 5 matches: too few to refit. Here the ladder is followed
+/// until the frame holds [`SearchCtx::density_floor`] stars, the rule
+/// [`decision_references`] has; the refit, the SIP fit and the decision are those of
+/// any candidate, and the decision alone says whether the match is chance.
+fn second_look(ctx: &SearchCtx, pass_trace: &mut PassTrace) -> Result<Option<SolveSolution>> {
+    let held = std::mem::take(&mut *ctx.held.lock().unwrap_or_else(|e| e.into_inner()));
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let mut rt = RungTrace::new(0, 0, 0.0, 0);
+    let mut found = None;
+    for HeldTrial { trial, first_look } in held {
+        if ctx.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            anyhow::bail!("cancelled");
+        }
+        let (ra, dec) = (first_look.seed_ra, first_look.seed_dec);
+        let radius = (ctx.long_px as f64 * trial.scale_arcsec / 3600.0 * 0.75).min(88.0);
+        let mut verify_stars = Vec::new();
+        let mut verify_level = 0usize;
+        for (level, &mag_lim) in ctx.verify_levels().iter().enumerate() {
+            let t = Instant::now();
+            let cone = ctx.cones.verify_cone(ra, dec, radius, mag_lim, ctx.obs_epoch);
+            TimingProfile::add(&ctx.timing.cone_ns, t.elapsed());
+            ctx.timing.cone_calls.fetch_add(1, Ordering::Relaxed);
+            match cone {
+                Ok(s) if s.len() > verify_stars.len() => {
+                    verify_stars = s;
+                    verify_level = level;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    frame = %ctx.frame_name,
+                    mag_limit = mag_lim,
+                    error = %e,
+                    "second look reference cone failed"
+                ),
+            }
+            let in_frame = references_in_frame(&trial.wcs, &verify_stars, ctx.width, ctx.height);
+            if in_frame.len() >= ctx.density_floor() {
+                break;
+            }
+        }
+        let tol_px = first_look.tol_px;
+        let (_, _, seed_pairs) =
+            count_inliers(&trial.wcs, &verify_stars, ctx.image_pts, ctx.width, ctx.height, tol_px);
+        let hypotheses = ctx.stats.hypotheses();
+        let look = SeedLook {
+            verify_stars: &verify_stars,
+            verify_level,
+            seed_pairs: &seed_pairs,
+            tol_px,
+            hypotheses,
+        };
+        let v = VerifyTrace { hypotheses_so_far: hypotheses, reject_reason: None, ..first_look };
+        found = decide_candidate(ctx, trial, &look, v, &mut rt, false);
+        if found.is_some() {
+            break;
+        }
+    }
+    pass_trace.rungs.push(rt);
+    Ok(found)
+}
+
+/// The refit of a candidate over its seed's inliers, SIP, and the decision on the
+/// final WCS. `None` is a refusal, recorded in `rt`. With `hold`, a candidate
+/// under `min_final_inliers` is refused before the decision and kept for
+/// [`second_look`].
+fn decide_candidate(
+    ctx: &SearchCtx,
+    trial: TrialResult,
+    look: &SeedLook,
+    mut v: VerifyTrace,
+    rt: &mut RungTrace,
+    hold: bool,
+) -> Option<SolveSolution> {
+    let &SearchCtx {
+        image_pts,
+        image_center,
+        width,
+        height,
+        total_detected,
+        cones,
+        cfg,
+        obs_epoch,
+        t0,
+        timing,
+        frame_name,
+        star_sigmas,
+        image_pts_raw,
+        ..
+    } = ctx;
+    let &SeedLook { verify_stars, verify_level, seed_pairs, tol_px, hypotheses } = look;
+    let seed_inliers = seed_pairs.len();
+    let verify_radius =
+        (ctx.long_px as f64 * trial.scale_arcsec / 3600.0 * 0.75).min(88.0);
+
             // 7. Second solve — full-field affine refit over inlier pairs.
             //
             // Fast path (≥ 50 seed inliers): existing single `refit_affine`
@@ -2399,11 +2667,11 @@ fn verify_trials(
                     // `refit_affine_iter` re-gathers pairs internally at
                     // `refit_tol`, so we don't need a pre-gather step.
                     refit_affine_iter(
-                        &seed_pairs,
+                        seed_pairs,
                         image_center,
                         &trial.wcs,
-                        &verify_stars,
-                        &image_pts,
+                        verify_stars,
+                        image_pts,
                         width,
                         height,
                         tol_px,
@@ -2413,8 +2681,8 @@ fn verify_trials(
                     let t = Instant::now();
                     let (_, _, refit_pairs) = count_inliers(
                         &trial.wcs,
-                        &verify_stars,
-                        &image_pts,
+                        verify_stars,
+                        image_pts,
                         width,
                         height,
                         refit_tol,
@@ -2430,7 +2698,7 @@ fn verify_trials(
                         // Keep the refitted WCS only when it doesn't degrade
                         // the inlier count (sanity guard against edge cases).
                         let t = Instant::now();
-                        let (ri, _, _) = count_inliers(&refitted, &verify_stars, &image_pts, width, height, tol_px);
+                        let (ri, _, _) = count_inliers(&refitted, verify_stars, image_pts, width, height, tol_px);
                         TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
                         timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
                         if ri >= seed_inliers {
@@ -2453,8 +2721,8 @@ fn verify_trials(
             let t = Instant::now();
             let (final_inliers, final_rss, _) = count_inliers(
                 &final_wcs,
-                &verify_stars,
-                &image_pts,
+                verify_stars,
+                image_pts,
                 width,
                 height,
                 tol_px,
@@ -2462,11 +2730,15 @@ fn verify_trials(
             TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
             timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
 
-            if final_inliers < cfg.min_final_inliers {
+            if hold && final_inliers < cfg.min_final_inliers {
                 v.final_inliers = final_inliers;
                 v.reject_reason = Some(format!("final_inliers {final_inliers} < min_final_inliers {}", cfg.min_final_inliers));
-                rt.verifies.push(v);
-                continue 'candidates;
+                rt.verifies.push(v.clone());
+                ctx.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(HeldTrial { trial, first_look: v });
+                return None;
             }
 
             let final_scale = final_wcs.pixel_scale_arcsec();
@@ -2517,7 +2789,7 @@ fn verify_trials(
                     // Precise profile: annealed, σ-weighted, σ-clipped SIP fit.
                     crate::sip::fit_sip_annealed(
                         &final_wcs,
-                        &verify_stars,
+                        verify_stars,
                         image_pts,
                         star_sigmas,
                         width,
@@ -2529,7 +2801,7 @@ fn verify_trials(
                     // Fast profile: existing two-stage SIP fit — byte-identical.
                     crate::sip::fit_sip(
                         &final_wcs,
-                        &verify_stars,
+                        verify_stars,
                         image_pts,
                         width,
                         height,
@@ -2541,7 +2813,7 @@ fn verify_trials(
                 match sip_result {
                     Some(w_ref) => {
                         let t = Instant::now();
-                        let (si_ref, srss_ref, sip_pairs_ref) = count_inliers(&w_ref, &verify_stars, image_pts, width, height, tol_px);
+                        let (si_ref, srss_ref, sip_pairs_ref) = count_inliers(&w_ref, verify_stars, image_pts, width, height, tol_px);
                         TimingProfile::add(&timing.count_inliers_ns, t.elapsed());
                         timing.count_inliers_calls.fetch_add(1, Ordering::Relaxed);
                         let srms_ref = if si_ref > 0 { (srss_ref / si_ref as f64).sqrt() } else { f64::MAX };
@@ -2558,7 +2830,7 @@ fn verify_trials(
                                 // Fit pass-1 SIP (uniform weights — same as fast path).
                                 let w_raw_opt = crate::sip::fit_sip(
                                     &final_wcs,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2570,7 +2842,7 @@ fn verify_trials(
                                         let t2 = Instant::now();
                                         let (si_raw, srss_raw, _) = count_inliers(
                                             &w_raw,
-                                            &verify_stars,
+                                            verify_stars,
                                             raw_pts,
                                             width,
                                             height,
@@ -2671,7 +2943,7 @@ fn verify_trials(
                             image_pts_raw.and_then(|raw_pts| {
                                 let w_raw = crate::sip::fit_sip(
                                     &final_wcs,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2681,7 +2953,7 @@ fn verify_trials(
                                 let t2 = Instant::now();
                                 let (si_raw, srss_raw, _) = count_inliers(
                                     &w_raw,
-                                    &verify_stars,
+                                    verify_stars,
                                     raw_pts,
                                     width,
                                     height,
@@ -2732,10 +3004,10 @@ fn verify_trials(
             let (refs, reference_mag_limit) = {
                 let (centre_ra, centre_dec) = sip_wcs.pixel_to_sky(width / 2.0, height / 2.0);
                 decision_references(
-                    references_in_frame(&sip_wcs, &verify_stars, width, height),
+                    references_in_frame(&sip_wcs, verify_stars, width, height),
                     verify_level,
-                    &verify_levels,
-                    density_floor,
+                    &ctx.verify_levels(),
+                    ctx.density_floor(),
                     |mag_lim| {
                         let t = Instant::now();
                         let res = cones.verify_cone(
@@ -2775,7 +3047,7 @@ fn verify_trials(
             let scan = scan_with(&trial.own_stars);
             let scan_quad4 = scan_with(&trial.quad4);
             let required_odds =
-                crate::verify::required_log10_odds(cfg.accept_log10_odds, hypotheses_so_far);
+                crate::verify::required_log10_odds(cfg.accept_log10_odds, hypotheses);
             if let Some(last) = rt.verifies.last_mut() {
                 last.reference_stars = refs.len();
                 last.reference_mag_limit = reference_mag_limit;
@@ -2797,7 +3069,7 @@ fn verify_trials(
                 test_stars = scan.test_stars,
                 peak_rank = scan.peak_rank,
                 scan_matched = scan.scan_matched,
-                hypotheses = hypotheses_so_far,
+                hypotheses,
                 required_log10_odds = required_odds,
                 "solve decision"
             );
@@ -2811,7 +3083,7 @@ fn verify_trials(
                     last.accepted = false;
                     last.reject_reason = Some(reason);
                 }
-                continue 'candidates;
+                return None;
             }
             let inlier_ratio = scan.matched_stars as f64 / refs.len() as f64;
             let solve_time_ms = t0.elapsed().as_millis() as u64;
@@ -2824,12 +3096,12 @@ fn verify_trials(
             // zero cost in normal solves.
             if crate::diag::dump_residuals_enabled() {
                 let (_, _, resid_pairs) =
-                    count_inliers(&sip_wcs, &verify_stars, &image_pts, width, height, tol_px);
+                    count_inliers(&sip_wcs, verify_stars, image_pts, width, height, tol_px);
                 crate::diag::dump_residual_field(frame_name, &resid_pairs);
             }
 
 
-            return Ok(Some(SolveSolution {
+            Some(SolveSolution {
                 pixel_scale_arcsec: sip_wcs.pixel_scale_arcsec(),
                 field_rotation_deg: sip_wcs.field_rotation_deg(),
                 matched_stars: scan.matched_stars,
@@ -2839,7 +3111,7 @@ fn verify_trials(
                 inlier_ratio,
                 log10_odds: scan.log10_odds,
                 reference_stars_in_frame: refs.len(),
-                hypotheses_verified: hypotheses_so_far,
+                hypotheses_verified: hypotheses,
                 catalog_used: "gaia_dr3".to_string(),
                 algorithm: "solvemyastro".to_string(),
                 solve_time_ms,
@@ -2847,9 +3119,7 @@ fn verify_trials(
                 // psf_fwhm_px is patched in by solve_inner after run_search returns,
                 // since only solve_inner has the PSF detection result in scope.
                 psf_fwhm_px: None,
-            }));
-        } // end 'candidates loop
-    Ok(None)
+            })
 }
 
 // ---------------------------------------------------------------------------
@@ -3061,6 +3331,59 @@ mod orchestrate_unit_tests {
     }
 
     #[test]
+    fn fov_rungs_over_the_whole_sky_end_where_the_blind_ladder_does() {
+        // 9576 px at 0.3957"/px: a 1.05° field.
+        let scale_only = SolveHints { pixel_scale_arcsec: Some(0.3957), ..Default::default() };
+        let around = SolveHints { ra: Some(85.4), dec: Some(-2.5), ..scale_only };
+        let fovs = |h: &SolveHints, px| -> Vec<f64> {
+            fov_rungs(px, h).iter().map(|r| r.fov_deg).collect()
+        };
+        let (sky, near) = (fovs(&scale_only, 9576), fovs(&around, 9576));
+        // Around a position the ladder is unchanged, down to 0.21°.
+        assert_eq!(near.len(), 9);
+        assert!(near.iter().any(|&f| f < 0.22));
+        // Over the whole sky the same rungs in the same order, less those past the first at or
+        // below FOV_MIN_DEG.
+        assert_eq!(sky.iter().filter(|&&f| f <= FOV_MIN_DEG).count(), 1);
+        let kept: Vec<f64> = near.iter().copied().filter(|&f| f > 0.32).collect();
+        assert_eq!(sky, kept);
+        // A field narrower than the blind ladder's end keeps its own rung and the wider ones.
+        let narrow = fovs(&scale_only, 2700);
+        assert!((narrow[0] - 0.3957 * 2700.0 / 3600.0).abs() < 1e-9);
+        assert!(narrow.iter().all(|&f| f >= narrow[0]));
+        assert_eq!(narrow.len(), 5);
+    }
+
+    #[test]
+    fn after_an_empty_index_the_spiral_keeps_what_the_indexes_do_not_serve() {
+        let served = 0.648;
+        // The widest rungs: for a field hinted that wide, or of unknown size.
+        for position in [false, true] {
+            assert!(spiral_after_index(9.0, served, None, position));
+            assert!(spiral_after_index(9.0, served, Some(6.0), position));
+            assert!(!spiral_after_index(9.0, served, Some(2.6), position));
+            assert!(!spiral_after_index(4.0, served, None, position));
+            assert!(!spiral_after_index(served, served, None, position));
+        }
+        // The rungs finer than the indexes reach: around a position only.
+        assert!(spiral_after_index(0.5, served, Some(0.5), true));
+        assert!(spiral_after_index(0.5, served, None, true));
+        assert!(!spiral_after_index(0.5, served, Some(0.5), false));
+    }
+
+    #[test]
+    fn the_hinted_scale_is_the_pixel_scale_or_the_field_over_the_frame() {
+        let scale = |pixel_scale_arcsec, fov_deg| {
+            hinted_scale(1800, &SolveHints { pixel_scale_arcsec, fov_deg, ..Default::default() })
+        };
+        assert_eq!(scale(Some(1.5), Some(9.0)), Some(1.5));
+        assert_eq!(scale(None, Some(1.0)), Some(2.0));
+        assert_eq!(scale(Some(0.0), None), None);
+        assert_eq!(scale(Some(f64::NAN), None), None);
+        assert_eq!(scale(None, None), None);
+    }
+
+    #[test]
     fn fov_rungs_blind_descends_from_max_to_min() {
         let hints = SolveHints::default(); // no hints → blind
         let rungs = fov_rungs(5000, &hints);
@@ -3094,6 +3417,36 @@ mod orchestrate_unit_tests {
         let flat: Vec<usize> = spiral_chunks(&cells).flatten().copied().collect();
         assert_eq!(flat, cells);
         assert_eq!(spiral_chunks::<usize>(&[]).count(), 0);
+    }
+
+    #[test]
+    fn two_agreeing_index_matches_are_both_verified_the_earlier_first() {
+        let matched = |ra: f64, scale: f64, star_idx: [usize; 4]| {
+            let d = scale / 3600.0;
+            index_trial(&crate::index::Hypothesis {
+                wcs: WcsSolution {
+                    crpix: (800.0, 800.0),
+                    crval: (ra, 20.0),
+                    cd: [[-d, 0.0], [0.0, d]],
+                    sip_forward: None,
+                    sip_reverse: None,
+                },
+                star_n: 9,
+                queries: 1,
+                star_idx,
+            })
+        };
+        let mut pending = Vec::new();
+        assert!(take_agreeing(&mut pending, matched(150.0, 1.0, [5, 2, 9, 7]), 0.5).is_none());
+        // Another place and another scale agree with nothing.
+        assert!(take_agreeing(&mut pending, matched(151.0, 1.0, [0, 1, 2, 3]), 0.5).is_none());
+        assert!(take_agreeing(&mut pending, matched(150.0, 1.1, [0, 1, 2, 3]), 0.5).is_none());
+        let pair = take_agreeing(&mut pending, matched(150.001, 1.001, [2, 4, 6, 8]), 0.5).expect("they agree");
+        assert_eq!(pair.iter().map(|t| t.tangent.0).collect::<Vec<_>>(), [150.0, 150.001], "each on its own fit");
+        assert_eq!(pair.iter().map(|t| t.quad4).collect::<Vec<_>>(), [[5, 2, 9, 7], [2, 4, 6, 8]]);
+        // The stars of both quads chose the pair, so neither counts them as evidence.
+        assert!(pair.iter().all(|t| t.own_stars == [2, 4, 5, 6, 7, 8, 9]));
+        assert_eq!(pending.len(), 2, "the pair is taken out, the others wait on");
     }
 
     #[test]
@@ -3385,5 +3738,115 @@ mod orchestrate_unit_tests {
             (None, None) => {} // both failed — deterministic by being consistent
             _ => panic!("prosac produced different Some/None results on identical inputs"),
         }
+    }
+
+    // ---- the second look ----
+
+    /// A 2"/px frame of 1600 x 1600 px with `faint` detections, four bright stars whose places a
+    /// seed predicts to 0.3 px, and a catalog whose bright end leaves only those four in the frame.
+    /// Returns what the first look and the second one make of the seed, and how many were held.
+    fn looks(faint: &[(f64, f64)]) -> (Option<SolveSolution>, usize, Option<SolveSolution>) {
+        const SIZE: f64 = 1600.0;
+        let wcs = WcsSolution {
+            crpix: (SIZE / 2.0, SIZE / 2.0),
+            crval: (150.0, 20.0),
+            cd: [[-2.0 / 3600.0, 0.0], [0.0, 2.0 / 3600.0]],
+            sip_forward: None,
+            sip_reverse: None,
+        };
+        let bright = [(300.0, 350.0), (1250.0, 280.0), (420.0, 1300.0), (1180.0, 1240.0)];
+        let record = |(x, y): (f64, f64), mag: f32| {
+            let (ra, dec) = wcs.pixel_to_sky(x, y);
+            crate::StarRecord { ra, dec, mag, pmra_mas_yr: 0.0, pmdec_mas_yr: 0.0 }
+        };
+        let mut stars: Vec<crate::StarRecord> = bright.iter().map(|&p| record(p, 11.0)).collect();
+        // Eight more in the cone and outside the frame: the ladder stops at the bright level.
+        stars.extend((0..8).map(|k| record((100.0 + 200.0 * k as f64, -60.0), 11.0)));
+        stars.extend((0..36).map(|k| record(faint_place(k), 13.0)));
+        let tmp = tempfile::tempdir().unwrap();
+        crate::cache::build_cache(stars, tmp.path(), 2016.0, |_| {}).unwrap();
+        let deep = StarCache::open(tmp.path()).unwrap();
+        let pixels = PixelCache::new(2016.0);
+
+        let mut image_pts = bright.to_vec();
+        image_pts.extend_from_slice(faint);
+        let mut seed = wcs.clone();
+        seed.crpix.0 += 0.3;
+        let (cfg, timing, stats) = (SolveConfig::default(), TimingProfile::default(), SolveStats::new());
+        let ctx = SearchCtx {
+            image_pts: &image_pts,
+            image_quads: &[],
+            group_size: 4,
+            min_quads: 3,
+            image_center: (SIZE / 2.0, SIZE / 2.0),
+            width: SIZE,
+            height: SIZE,
+            long_px: SIZE as usize,
+            total_detected: image_pts.len(),
+            rungs: &[],
+            center: None,
+            search_radius: 1.0,
+            cones: ConeSource::Legacy { deep: &deep, deep_pc: &pixels, bright: None, bright_pc: None },
+            cfg: &cfg,
+            obs_epoch: 2016.0,
+            t0: Instant::now(),
+            cancel: None,
+            timing: &timing,
+            truth: None,
+            frame_name: "second_look",
+            star_sigmas: None,
+            image_pts_raw: None,
+            stats: &stats,
+            held: Mutex::new(Vec::new()),
+        };
+        let trial = TrialResult {
+            tangent: seed.crval,
+            scale_arcsec: seed.pixel_scale_arcsec(),
+            wcs: seed,
+            quad_match_pairs: 4,
+            refit: None,
+            own_stars: vec![0, 1, 2, 3],
+            quad4: [0, 1, 2, 3],
+            path: SearchPath::Spiral,
+            recentered: false,
+        };
+        let mut rt = RungTrace::new(0, 0, 0.0, 0);
+        let first = verify_trials(&ctx, vec![trial], &mut rt).unwrap();
+        assert_eq!(rt.verifies[0].seed_inliers, 4, "the seed matches its four bright stars");
+        let held = ctx.held.lock().unwrap().len();
+        let mut pass = PassTrace::new(true);
+        let second = second_look(&ctx, &mut pass).unwrap();
+        // The failure's class and the scale retry read this count: the first look's stays.
+        assert!(pass.rungs.iter().flat_map(|r| &r.verifies).all(|v| v.seed_inliers == 4));
+        assert_eq!(stats.hypotheses(), 1, "a second look is not a new hypothesis");
+        (first, held, second)
+    }
+
+    /// Place `k` of 36, spread over the frame off any regular grid.
+    fn faint_place(k: usize) -> (f64, f64) {
+        let k = k as f64;
+        (50.0 + (k * 0.618_034).fract() * 1500.0, 50.0 + (k * 0.754_878).fract() * 1500.0)
+    }
+
+    #[test]
+    fn a_right_seed_with_four_matches_is_decided_on_the_deeper_list() {
+        let faint: Vec<_> = (0..36).map(faint_place).collect();
+        let (first, held, second) = looks(&faint);
+        assert!(first.is_none(), "four matches cannot be refitted, and the search goes on");
+        assert_eq!(held, 1);
+        let sol = second.expect("the frame's 36 fainter stars confirm the seed");
+        assert!(sol.matched_stars >= 36, "matched {}", sol.matched_stars);
+        assert!(sol.log10_odds > crate::verify::ACCEPT_LOG10_ODDS);
+        assert!(sol.rms_residual_px < 0.1, "refitted: the seed's 0.3 px are gone, {}", sol.rms_residual_px);
+    }
+
+    #[test]
+    fn a_chance_seed_with_four_matches_is_refused_by_the_decision() {
+        // The same four bright stars, and 36 detections where the catalog has none.
+        let faint: Vec<_> = (0..36).map(faint_place).map(|(x, y)| (y, 1600.0 - x)).collect();
+        let (first, held, second) = looks(&faint);
+        assert!(first.is_none());
+        assert_eq!(held, 1);
+        assert!(second.is_none(), "odds {:?}", second.map(|s| s.log10_odds));
     }
 }

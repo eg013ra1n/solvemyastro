@@ -2550,7 +2550,7 @@ mod tests {
     /// saturation-class frames (0023, Pane 4, Pane 7, 0010). The plan
     /// requires confirming that ≥30% of 0023's detections sit at the
     /// 16-bit ceiling before designing the saturated-core gate in
-    /// `adaptive_detection.rs::hfd_at`. If the histogram disconfirms
+    /// `adaptive_detection.rs` (rustafits). If the histogram disconfirms
     /// the hypothesis, the gate design changes (different threshold,
     /// weighted-centroid only, etc.).
     #[test]

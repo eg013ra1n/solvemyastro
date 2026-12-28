@@ -5,6 +5,60 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `SolveConfig::whole_sky_without_index`, `true` by default. Set to `false`, a solve that is
+  given no quad index searches around the position hint only and does not walk the whole sky.
+
+### Fixed
+
+- A right place on the sky is no longer dropped because only 4 or 5 stars matched at
+  first. In a narrow field the short list of bright catalog stars can leave a handful of
+  them in the frame, too few to refit the match, and the search threw such a place away
+  before the decision that tells a real match from a chance one. Now, when a search ends
+  with nothing, those places are looked at once more against a deeper list, refitted and
+  decided by the same odds (10^9 to 1) as any other. A frame that solves without this
+  solves as before, to the last digit.
+- A solution found through a quad index fits its stars where it used to stall. After the
+  first 16 matches the search waits for two that agree, and it then tried only the later
+  one of the two. Now it tries both. On one frame of M 101 that is 51 matched stars with a
+  residual of 0.3 px, not 20 with 4.3 px.
+
+### Changed
+
+- With a quad index, a frame with a wrong position is found sooner. When the search around the
+  position finds nothing, on every detection too, the index is now asked next, over the whole sky
+  and from a fifth of the scale hint to five times it; it used to come after the retries at other
+  scales. Those run only for a field narrower than the index serves. A frame whose scale hint is more
+  than 5 times too coarse, up to 8 times, is no longer found around its position when an index is
+  given. `solve`, and `solve_with_index` with no index, search as before.
+- After an index that found nothing, the sky is searched at field sizes of 6° and wider only when
+  the scale hint gives a field that wide, or there is no scale hint. On a frame of 2.6° these sizes
+  took half the time and 2.5 GB of memory.
+- With the next rustafits release the stars are measured about their own centres, so every solution moves a little, mostly by
+  a small part of a pixel, and fits its stars better: the median residual of 441 frames went from 0.24 to 0.16 px. A few
+  frames whose distortion fit went wrong in one corner now get it right.
+- A frame that cannot be used is refused at once. When the file cannot be read, has
+  too few stars or holds only streaks, no hint can change that, yet the retries of a
+  solve with a position read the file and looked for its stars again, twice. Now the
+  stars are found before the first search and kept for every retry. (With
+  `centroid_refinement = Auto`, a frame whose refined positions are not good enough is
+  still read a second time, as before.) The retry on every detection is left out when it
+  would match the same stars as the first search.
+- A search of the whole sky with a scale hint ends where the search without any hint
+  does: the field sizes finer than the hint stop at the first one at or below 0.57°.
+  They reached 0.15° before, which only a search around a position can afford. The
+  hint's own field size is always searched, however narrow. A frame narrower than
+  0.57° whose position is unknown or wrong, and whose scale hint is also too coarse, is
+  no longer found this way.
+- The second, density-balanced pass of a search skips the places where the first pass
+  already tried the same stars.
+- The trace of a search keeps sums for each field size (`diag::RungTrace::totals`)
+  instead of a record for every place it tried. `RungTrace::cells` is filled only with
+  `SOLVEMYASTRO_DEBUG=1`.
+
 ## [0.4.2] — 2026-12-27
 
 Frames whose stars trail alike now solve, and the documentation was rewritten.

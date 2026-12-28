@@ -12,8 +12,8 @@ The two published packs can be downloaded ready-made; the
 ship them with a program, or want to know when a solve uses them.
 
 A frame with both hints, position **and** scale, is searched around the hint
-without the index, which is near-instant when the hint is good. Only when that
-fails, and a retry drops one of the hints, does the index come in.
+without the index, which is near-instant when the hint is good. When that fails,
+the index is asked, over the whole sky.
 
 ## Packs
 
@@ -207,7 +207,7 @@ let solution = solve_with_index(
 
 | Hints | Index used? | Scale range searched |
 |-------|-------------|----------------------|
-| position + scale | no: spiral, exactly as `solve` | — |
+| position + scale | after the search around the position found nothing: whole sky | hint ÷5 … ×5 |
 | position only | yes; matches far from the hint are dropped | 0.1–120″/px |
 | scale only | yes, whole sky | hint ÷5 … ×5 |
 | none | yes, whole sky | 0.1–120″/px |
@@ -215,9 +215,14 @@ let solution = solve_with_index(
 `SolveHints::fov_deg` counts as a scale hint. The position filter keeps
 centres within `search_radius_deg` plus one field width of the hint.
 
-The retries inside `solve_with_index` (every detection, the scale-recovery steps and the
-position-cleared retry) apply the same rule, so a retry without a usable scale
-uses the index too.
+After an index that found nothing, the search around the position runs once more on every
+detection, elongated ones included. The scale-recovery steps of `solve` follow only when the
+hinted field is narrower than the packs serve (`QuadIndex::min_fov_deg`), and no step walks the
+whole sky.
+
+`SolveConfig::whole_sky_without_index = false` is for a program that always ships the packs: a
+solve that is given none then ends with a `SolveFailure` instead of walking the whole sky for
+minutes. Around a position it searches as usual.
 
 ### Behaviour
 
@@ -235,8 +240,8 @@ uses the index too.
    above 0.01 is discarded where they leave part of the frame uncovered.
 4. If no hypothesis verifies, the spiral runs only where the index did not
    look:
-   - rungs of 6° and wider, which are cheap and catch wide lenses whose
-     distortion defeats 4-star hypotheses;
+   - rungs of 6° and wider, which catch wide lenses whose distortion defeats
+     4-star hypotheses, when the hinted field is that wide or no scale is given;
    - with a position hint only, the rungs finer than the packs reach.
 
    A frame nothing can solve blind then fails in 10 to 20 s instead of minutes.
