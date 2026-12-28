@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- With the next rustafits release the stars are measured about their own centres, so every solution moves a little, mostly by
+  a small part of a pixel, and fits its stars better: the median residual of 441 frames went from 0.24 to 0.16 px. A few
+  frames whose distortion fit went wrong in one corner now get it right.
 - A frame that cannot be used is refused at once. When the file cannot be read, has
   too few stars or holds only streaks, no hint can change that, yet the retries of a
   solve with a position read the file and looked for its stars again, twice. Now the
