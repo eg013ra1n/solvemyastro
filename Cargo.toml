@@ -1,6 +1,6 @@
 [package]
 name = "solvemyastro"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 authors = ["Vilen Sharifov <vilen.sharifov@gmail.com>"]
 description = "Astrometric plate solver for FITS and XISF images: blind or with hints, WCS with SIP distortion. Library and command, with the tools that build star catalogs from Gaia DR3."
@@ -58,7 +58,7 @@ cli = ["catalog", "dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 # FITS/XISF reading and star detection; the package is `rustafits`, its library `astroimage`. Star selection is here.
-rustafits = ">=1.9.1, <3"
+rustafits = "3.0.0"
 nalgebra = "0.35"
 rayon = "1.10"
 anyhow = "1"

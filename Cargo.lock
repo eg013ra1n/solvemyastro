@@ -1042,9 +1042,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rustafits"
-version = "2.0.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e2079cd39245d9e964ad51f90307ef4d1260532809c9e5a6487159f3071e39e"
+checksum = "6826383fb44fd7565fe23dc6806b461a45ea5c9c37e9bc060a7c2fb0bb328483"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -1213,7 +1213,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "solvemyastro"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "byteorder",

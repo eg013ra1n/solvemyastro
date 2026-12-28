@@ -25,11 +25,12 @@ The library, in `Cargo.toml`:
 
 ```toml
 [dependencies]
-solvemyastro = "0.4"
+solvemyastro = "0.5"
 ```
 
-Coming from 0.4.1: nothing in the API or the command line changed. If your
-program also uses `rustafits`, read the note in [CHANGELOG.md](CHANGELOG.md).
+Coming from 0.4: the command line is the same, and `SolveConfig` has one new
+field, `whole_sky_without_index`. If your program also uses `rustafits`, move it
+to 3.0 together with this crate; see [CHANGELOG.md](CHANGELOG.md).
 
 ## First solve
 
@@ -322,7 +323,7 @@ distortion is fitted last, and left out when the matched stars cannot support it
 fill only one row or one column of a 3x3 grid over the frame, for one).
 
 Images are read, and stars detected, by
-[rustafits](https://crates.io/crates/rustafits) (1.9.1 up to, but not including, 3.0).
+[rustafits](https://crates.io/crates/rustafits) (3.0 or a later 3.x).
 
 solvemyastro is the plate solver of
 [Athenaeum](https://github.com/eg013ra1n/athenaeum), a file and catalog manager for

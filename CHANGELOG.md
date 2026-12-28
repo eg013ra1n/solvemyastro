@@ -5,12 +5,13 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-28
 
 ### Added
 
-- `SolveConfig::whole_sky_without_index`, `true` by default. Set to `false`, a solve that is
-  given no quad index searches around the position hint only and does not walk the whole sky.
+- `SolveConfig::whole_sky_without_index`, `true` by default. A program that builds a `SolveConfig` field by field has to
+  name it. Set to `false`, a solve that is given no quad index searches around the position hint
+  only and does not walk the whole sky.
 
 ### Fixed
 
@@ -37,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After an index that found nothing, the sky is searched at field sizes of 6° and wider only when
   the scale hint gives a field that wide, or there is no scale hint. On a frame of 2.6° these sizes
   took half the time and 2.5 GB of memory.
-- With the next rustafits release the stars are measured about their own centres, so every solution moves a little, mostly by
+- It needs rustafits 3.0. The stars are measured about their own centres there, so every solution moves a little, mostly by
   a small part of a pixel, and fits its stars better: the median residual of 441 frames went from 0.24 to 0.16 px. A few
   frames whose distortion fit went wrong in one corner now get it right.
 - A frame that cannot be used is refused at once. When the file cannot be read, has
