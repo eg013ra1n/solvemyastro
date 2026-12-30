@@ -25,12 +25,13 @@ The library, in `Cargo.toml`:
 
 ```toml
 [dependencies]
-solvemyastro = "0.5"
+solvemyastro = "0.6"
 ```
 
-Coming from 0.4: the command line is the same, and `SolveConfig` has one new
-field, `whole_sky_without_index`. If your program also uses `rustafits`, move it
-to 3.0 together with this crate; see [CHANGELOG.md](CHANGELOG.md).
+Coming from 0.5: the command line is the same, and `SolveConfig` has one new
+field, `walk_whole_sky`. The CD matrix of a solution now holds the linear terms of
+the distortion, and the scale and the angle are those of the middle of the frame;
+see [CHANGELOG.md](CHANGELOG.md).
 
 ## First solve
 

@@ -1,6 +1,6 @@
 [package]
 name = "solvemyastro"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Vilen Sharifov <vilen.sharifov@gmail.com>"]
 description = "Astrometric plate solver for FITS and XISF images: blind or with hints, WCS with SIP distortion. Library and command, with the tools that build star catalogs from Gaia DR3."
