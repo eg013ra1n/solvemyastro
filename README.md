@@ -210,6 +210,9 @@ The example also needs `anyhow = "1"`.
   coefficient: the constant and linear ones (`A_0_0`, `A_1_0`, ...) are not zero.
 - A search that found nothing returns an error that downcasts to `SolveFailure`,
   with the reason as a `FailureClass`.
+- `SolveConfig::walk_whole_sky = false` keeps a blind solve within the time and memory
+  of the index search. By default an image the index does not know is still searched for
+  over the whole sky at the widest fields, which can take gigabytes.
 - The solver applies its odds test itself. The other last checks of the command are
   in the `accept` module, for you to call.
 - `register` aligns one frame to another by their stars, without a catalog.

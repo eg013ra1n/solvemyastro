@@ -169,3 +169,41 @@ fn without_an_index_the_sky_is_not_walked_when_told_so() {
     assert!(sol.is_err());
     assert!(said(&events, WHOLE_SKY) && said(&events, SCALE_SWEEP));
 }
+
+#[test]
+fn the_sky_is_never_walked_when_told_so() {
+    let s = synthetic_sky();
+    let cache = Caches::deep_only(&s.cache);
+    let never = SolveConfig { walk_whole_sky: false, ..SolveConfig::default() };
+    let run = |frame: &PathBuf, h: SolveHints, indexes: &[&QuadIndex], cfg: &SolveConfig| {
+        events_of(|| solve_with_index(frame, &h, &cache, indexes, cfg, None))
+    };
+
+    // No hints, a picture the index does not know: no field size is left to the sky, where the default keeps the widest.
+    let (events, sol) = run(&s.stranger, hints(None, None), &[&s.index], &never);
+    assert!(sol.unwrap_err().is::<SolveFailure>());
+    assert_eq!(walked(&events), [0]);
+    let (events, sol) = run(&s.stranger, hints(None, Some(4.5)), &[&s.index], &SolveConfig::default());
+    assert!(sol.is_err());
+    assert_eq!(walked(&events), [2], "7.0 and 10.5 degrees");
+
+    // The index still answers for the picture it knows, and a position is searched around as ever.
+    let (_, sol) = run(&s.frame, hints(None, None), &[&s.index], &never);
+    assert_in_place(&sol.unwrap());
+    let (_, sol) = run(&s.frame, hints(Some(0.0), Some(1.0)), &[&s.index], &never);
+    assert_in_place(&sol.unwrap());
+
+    // A wrong position with a wide scale: every step around it, the index over the whole sky, and no walk.
+    let (events, sol) = run(&s.stranger, hints(Some(20.0), Some(4.5)), &[&s.index], &never);
+    assert!(sol.unwrap_err().is::<SolveFailure>());
+    assert!(said(&events, WHOLE_SKY));
+    assert_eq!(walked(&events), [0]);
+
+    // Without an index either, though `whole_sky_without_index` is left on.
+    let (events, sol) = run(&s.frame, hints(None, Some(1.0)), &[], &never);
+    assert!(sol.unwrap_err().is::<SolveFailure>());
+    assert!(!said(&events, "solve started"), "no search began");
+    let (events, sol) = run(&s.frame, hints(Some(20.0), Some(1.0)), &[], &never);
+    assert!(sol.unwrap_err().is::<SolveFailure>());
+    assert!(said(&events, SCALE_SWEEP) && !said(&events, WHOLE_SKY));
+}

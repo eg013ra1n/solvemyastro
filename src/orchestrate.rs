@@ -1509,7 +1509,7 @@ pub(crate) fn solve_inner(
         _ => None,
     };
     let search_radius = hints.search_radius_deg.unwrap_or(DEFAULT_HINTED_RADIUS_DEG);
-    if center.is_none() && indexes.is_empty() && !cfg.whole_sky_without_index {
+    if center.is_none() && indexes.is_empty() && !(cfg.walk_whole_sky && cfg.whole_sky_without_index) {
         return Err(anyhow::Error::new(crate::diag::SolveFailure {
             class: crate::diag::FailureClass::Unclassified,
             best_attempt: None,
@@ -1637,10 +1637,12 @@ pub(crate) fn solve_inner(
             Ok(None) => {
                 let covered = narrowest_served_deg(indexes);
                 let hinted_fov = det.hinted_fov_deg(hints);
+                // Without a position the spiral is a walk over the whole sky.
+                let may_walk = has_position || cfg.walk_whole_sky;
                 spiral_rungs = rungs
                     .iter()
                     .copied()
-                    .filter(|r| spiral_after_index(r.fov_deg, covered, hinted_fov, has_position))
+                    .filter(|r| may_walk && spiral_after_index(r.fov_deg, covered, hinted_fov, has_position))
                     .collect();
                 ctx.rungs = &spiral_rungs;
                 tracing::warn!(

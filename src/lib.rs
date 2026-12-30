@@ -298,6 +298,15 @@ pub struct SolveConfig {
     /// looks around the position hint only; without a position, or when nothing is found there, it
     /// ends with a [`SolveFailure`]. With an index the field changes nothing.
     pub whole_sky_without_index: bool,
+    /// Whether the whole sky may be searched place by place at all, with an index or without.
+    /// Default `true`: after an index that found nothing the widest field sizes (6° and up) are still
+    /// looked for over the whole sky, which can take gigabytes of memory. When `false` that never
+    /// happens: a solve without a position ends with a [`SolveFailure`] as soon as the index has found
+    /// nothing, and one without an index too, whatever [`whole_sky_without_index`] says. The search
+    /// around a position hint is the same.
+    ///
+    /// [`whole_sky_without_index`]: SolveConfig::whole_sky_without_index
+    pub walk_whole_sky: bool,
     /// PSF centroid refinement mode for the detection stage.
     ///
     /// Default [`CentroidRefinement::Off`]. Set to [`CentroidRefinement::Auto`]
@@ -337,6 +346,7 @@ impl Default for SolveConfig {
             b2_scale_lo_factor: 0.125,
             b2_scale_hi_factor: 2.0,
             whole_sky_without_index: true,
+            walk_whole_sky: true,
             centroid_refinement: CentroidRefinement::Off,
             ransac_seed: 0x5F3759DF_5F3759DF,
             register_inlier_tol_arcsec: None,
@@ -512,7 +522,8 @@ pub fn solve(
 /// ([`QuadIndex::min_fov_deg`]).
 ///
 /// The sky itself is searched after an empty index only at field sizes of 6° and wider, and
-/// only when the hints' own field is that wide or no scale is given.
+/// only when the hints' own field is that wide or no scale is given. With
+/// [`SolveConfig::walk_whole_sky`] off it is not searched at all.
 pub fn solve_with_index(
     image: &Path,
     hints: &SolveHints,
@@ -663,7 +674,7 @@ fn solve_with_index_stats(
         }
     }
 
-    if !has_index && cfg.whole_sky_without_index {
+    if !has_index && cfg.whole_sky_without_index && cfg.walk_whole_sky {
         if let Some(sol) = whole_sky() {
             return Ok(sol);
         }
@@ -705,6 +716,7 @@ mod fallback_config_tests {
         let c = SolveConfig::default();
         assert!(c.scale_fallback_enabled);
         assert!(c.whole_sky_without_index);
+        assert!(c.walk_whole_sky);
         assert_eq!(c.b1_min_inliers, 2);
         assert_eq!(c.b2_scale_lo_factor, 0.125);
         assert_eq!(c.b2_scale_hi_factor, 2.0);
