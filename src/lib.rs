@@ -354,8 +354,8 @@ pub struct SolveSolution {
     /// `wcs.pixel_to_sky(wcs.crpix.0, wcs.crpix.1)`. Evaluate the WCS with [`WcsSolution::pixel_to_sky`] and
     /// [`WcsSolution::sky_to_pixel`].
     pub wcs: WcsSolution,
-    /// Plate scale, arcsec per pixel: the geometric mean of the CD matrix's two
-    /// axes ([`WcsSolution::pixel_scale_arcsec`]). Constant across the field — the
+    /// Plate scale at the frame's middle, arcsec per pixel: the geometric mean of the
+    /// two axes ([`WcsSolution::pixel_scale_arcsec`]). Constant across the field — the
     /// per-position scale variation due to SIP is not captured here.
     pub pixel_scale_arcsec: f64,
     /// Field rotation, degrees in `[0, 360)`

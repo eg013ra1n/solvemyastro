@@ -947,8 +947,9 @@ fn refit_affine(
 ///   1. Fit affine via `refit_affine`.
 ///   2. Recount inliers and compute per-pair residuals.
 ///   3. Compute σ of residual distances; drop pairs with residual > `sigma_clip` × σ.
-///   4. Repeat until residual RMS changes < `rms_rtol` (3%) OR the inlier set
-///      is stable (Jaccard similarity > 0.97) OR fewer than 6 pairs survive.
+///   4. Repeat until the inlier set is stable (Jaccard similarity > 0.97) OR it no
+///      longer grows and the residual RMS changes < `rms_rtol` (3%) OR fewer than
+///      6 pairs survive.
 ///
 /// **Gate:** callers MUST only invoke this when `seed_inliers < 50`.
 /// Easy frames (≥ 50 inliers) must use the existing single `refit_affine` path
@@ -1005,7 +1006,11 @@ fn refit_affine_iter(
             && prev_rms > 0.0
             && (prev_rms - rms).abs() / prev_rms <= RMS_RTOL;
         let set_stable = jaccard >= JACCARD_STABLE;
-        if rms_converged || set_stable {
+        // The RMS says nothing while the set still grows: every pair lies within
+        // `refit_tol`, so a fit over a corner of the frame keeps the same RMS as it
+        // takes in more of it, and stopping there leaves a skewed matrix (#165).
+        let still_growing = cur_pairs.len() > prev_pair_count;
+        if set_stable || (rms_converged && !still_growing) {
             break;
         }
 
@@ -2656,8 +2661,9 @@ fn decide_candidate(
             //
             // Robust path (< 50 seed inliers): iterative σ-clipped refit
             // (`refit_affine_iter`) that runs up to 5 rounds of refit →
-            // σ-clip → refit, stopping when RMS change ≤ 3% or the inlier
-            // set is stable (Jaccard > 0.97). Only weak seeds pay this cost.
+            // σ-clip → refit, stopping when the inlier set is stable (Jaccard >
+            // 0.97) or, once it no longer grows, when RMS change ≤ 3%. Only weak
+            // seeds pay this cost.
             const ITER_REFIT_GATE: usize = 50;
             let refit_tol = (tol_px * 2.0).min(MAX_MATCH_PX);
             let final_wcs = if seed_pairs.len() >= 6 {
@@ -3101,6 +3107,9 @@ fn decide_candidate(
             }
 
 
+            // Everything above judged the fit as it was made; the same map leaves
+            // with its linear part in the CD matrix, where every reader looks for it.
+            let sip_wcs = sip_wcs.with_linear_terms_in_cd();
             Some(SolveSolution {
                 pixel_scale_arcsec: sip_wcs.pixel_scale_arcsec(),
                 field_rotation_deg: sip_wcs.field_rotation_deg(),
@@ -3848,5 +3857,47 @@ mod orchestrate_unit_tests {
         assert!(first.is_none());
         assert_eq!(held, 1);
         assert!(second.is_none(), "odds {:?}", second.map(|s| s.log10_odds));
+    }
+}
+
+#[cfg(test)]
+mod weak_refit_tests {
+    use super::*;
+
+    /// Issue #165: a frame with a cubic distortion and a first match that is right in
+    /// one corner only, on a matrix skewed by 0.6 degrees. While the matched stars grow
+    /// out of that corner their RMS stands still; the refit must go on to the whole frame.
+    #[test]
+    fn the_refit_goes_on_while_it_takes_in_stars() {
+        let (w, h) = (6248.0, 4176.0);
+        let step = 1.885 / 3600.0;
+        let linear = |cd| WcsSolution { crpix: (w / 2.0, h / 2.0), crval: (312.0, 31.5), cd, sip_forward: None, sip_reverse: None };
+        let truth = linear([[-step, 0.0], [0.0, step]]);
+        // The frame's stars: a jittered lattice; the detector sees them distorted.
+        let (mut cat, mut seen) = (Vec::new(), Vec::new());
+        for i in 0..28 {
+            for j in 0..19 {
+                let x = 110.0 + 220.0 * i as f64 + ((i * 37 + j * 53) % 97) as f64;
+                let y = 110.0 + 215.0 * j as f64 + ((i * 61 + j * 29) % 89) as f64;
+                let (u, v) = (x - w / 2.0, y - h / 2.0);
+                let k = 1.0 + 3.8e-10 * (u * u + v * v);
+                let (ra, dec) = truth.pixel_to_sky(x, y);
+                cat.push(CatalogStar { ra, dec, mag: 10.0 });
+                seen.push((w / 2.0 + u * k, h / 2.0 + v * k));
+            }
+        }
+        let tan = 0.6_f64.to_radians().tan();
+        let mut start = linear([[-step, step * tan], [0.0, step]]);
+        // Right at the corner's own star, wrong by the skew away from its row.
+        let corner = (1500.0, 900.0);
+        let (at, want) = (start.pixel_to_sky(corner.0, corner.1), truth.pixel_to_sky(corner.0, corner.1));
+        start.crval = (start.crval.0 + want.0 - at.0, start.crval.1 + want.1 - at.1);
+        let tol = 1.6;
+        let (n, _, pairs) = count_inliers(&start, &cat, &seen, w, h, tol);
+        assert!((6..50).contains(&n), "a weak first match: {n}");
+        let fit = refit_affine_iter(&pairs, (w / 2.0, h / 2.0), &start, &cat, &seen, w, h, tol).unwrap();
+        let (all, _, _) = count_inliers(&fit, &cat, &seen, w, h, 2.0 * tol);
+        let skew = ((-fit.cd[0][1]).atan2(fit.cd[1][1]) - (-fit.cd[1][0]).atan2(-fit.cd[0][0])).to_degrees();
+        assert!(skew.abs() < 0.02, "the axes are {skew} degrees off square, {all} stars");
     }
 }
