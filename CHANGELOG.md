@@ -5,6 +5,15 @@ All notable changes to solvemyastro will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `SolveConfig::walk_whole_sky`, `true` by default. A program that builds a `SolveConfig` field by field has to name it.
+  Set to `false`, the whole sky is never searched place by place: a solve without a position ends with a `SolveFailure` as
+  soon as the quad index has found nothing. It is for a program with little memory, such as a service that solves pictures:
+  after an empty index the widest fields are otherwise still looked for over the whole sky, and that can take gigabytes.
+
 ## [0.5.0] — 2026-12-28
 
 ### Added

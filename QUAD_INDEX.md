@@ -224,6 +224,10 @@ whole sky.
 solve that is given none then ends with a `SolveFailure` instead of walking the whole sky for
 minutes. Around a position it searches as usual.
 
+`SolveConfig::walk_whole_sky = false` goes further: also after an index that found nothing the
+sky is not walked, where the default still looks for fields of 6° and wider. A blind solve then
+ends in the time and the memory of the index search.
+
 ### Behaviour
 
 1. Image quads are built from the 150 brightest stars, brightest first, and
