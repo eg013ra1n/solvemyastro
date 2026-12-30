@@ -255,6 +255,9 @@ impl WcsSolution {
     /// derivative at the reference pixel (the frame's middle in the solver's
     /// solutions), and the mean of what the X and the Y axis say: with skew the two
     /// differ and neither is preferred (Calabretta & Greisen 2002, eqs. 191, 192).
+    /// North is the one at the sky the reference pixel looks at: the distortion's
+    /// constant terms put it beside the tangent point, and near a pole the meridians
+    /// of the two places are turned by the difference of their RA times sin(Dec).
     pub fn field_rotation_deg(&self) -> f64 {
         let d = self.derivative_at_crpix();
         let hand = (d[0][0] * d[1][1] - d[0][1] * d[1][0]).signum();
@@ -262,7 +265,9 @@ impl WcsSolution {
         let y = (-d[0][1]).atan2(d[1][1]).to_degrees();
         // The mean on the circle: half the short way from Y to X.
         let apart = (x - y + 540.0).rem_euclid(360.0) - 180.0;
-        (y + apart / 2.0).rem_euclid(360.0)
+        let (ra, dec) = self.pixel_to_sky(self.crpix.0, self.crpix.1);
+        let d_ra = (ra - self.crval.0 + 540.0).rem_euclid(360.0) - 180.0;
+        (y + apart / 2.0 - d_ra * dec.to_radians().sin()).rem_euclid(360.0)
     }
 }
 
@@ -345,22 +350,35 @@ mod tests {
     }
 
     /// The angle and the scale against the map itself: small steps along both pixel
-    /// axes about the reference pixel, read on the tangent plane.
+    /// axes about the reference pixel, read on the plane that touches the sky where the
+    /// reference pixel looks, two pixels from the tangent point: near a pole north is
+    /// another one there.
     #[test]
     fn rotation_and_scale_are_those_of_the_whole_map() {
-        for rot in [0.2, 95.8, 275.6] {
-            let w = repaired(rot);
+        for (rot, dec, hand) in [
+            (0.2, 31.496, -1.0),
+            (95.8, 31.496, -1.0),
+            (275.6, 31.496, -1.0),
+            (275.6, 89.9, -1.0),
+            (95.8, 89.9, 1.0),
+            (275.6, -89.9, -1.0),
+        ] {
+            let mut w = repaired(rot);
+            w.crval.1 = dec;
+            // A mirrored frame: the X axis of the matrix turned round.
+            w.cd = w.cd.map(|row| [-hand * row[0], row[1]]);
+            let (ra0, dec0) = w.pixel_to_sky(w.crpix.0, w.crpix.1);
             let on_plane = |u: f64, v: f64| {
                 let (ra, dec) = w.pixel_to_sky(w.crpix.0 + u, w.crpix.1 + v);
-                tan::sky_to_tangent(ra, dec, w.crval.0, w.crval.1)
+                tan::sky_to_tangent(ra, dec, ra0, dec0)
             };
             let step = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0) / 40.0, (a.1 - b.1) / 40.0);
             let x = step(on_plane(20.0, 0.0), on_plane(-20.0, 0.0));
             let y = step(on_plane(0.0, 20.0), on_plane(0.0, -20.0));
-            let (rx, ry) = ((-x.1).atan2(-x.0).to_degrees(), (-y.0).atan2(y.1).to_degrees());
+            let (rx, ry) = ((hand * x.1).atan2(hand * x.0).to_degrees(), (-y.0).atan2(y.1).to_degrees());
             let want = ry + ((rx - ry + 540.0).rem_euclid(360.0) - 180.0) / 2.0;
             let off = (w.field_rotation_deg() - want + 540.0).rem_euclid(360.0) - 180.0;
-            assert!(off.abs() < 1e-4, "{rot}: {} against {want}", w.field_rotation_deg());
+            assert!(off.abs() < 1e-4, "{rot} at {dec}: {} against {want}", w.field_rotation_deg());
             let scale = (x.0.hypot(x.1) * y.0.hypot(y.1)).sqrt() * 3600.0;
             assert!((w.pixel_scale_arcsec() / scale - 1.0).abs() < 1e-6);
         }
@@ -377,7 +395,9 @@ mod tests {
         assert!((f.pixel_scale_arcsec() - w.pixel_scale_arcsec()).abs() < 1e-9);
         // The matrix alone now has them too.
         let bare = WcsSolution { sip_forward: None, sip_reverse: None, ..f.clone() };
-        assert!((bare.field_rotation_deg() - w.field_rotation_deg()).abs() < 1e-9);
+        for (m, n) in bare.cd.iter().flatten().zip(w.derivative_at_crpix().iter().flatten()) {
+            assert!((m - n).abs() < 1e-15, "{m} {n}");
+        }
         for x in [0.0, 1500.0, 3124.0, 6247.0] {
             for y in [0.0, 900.0, 2088.0, 4175.0] {
                 let (s, t) = (w.pixel_to_sky(x, y), f.pixel_to_sky(x, y));

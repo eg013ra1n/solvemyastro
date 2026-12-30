@@ -947,16 +947,16 @@ fn refit_affine(
 ///   1. Fit affine via `refit_affine`.
 ///   2. Recount inliers and compute per-pair residuals.
 ///   3. Compute σ of residual distances; drop pairs with residual > `sigma_clip` × σ.
-///   4. Repeat until the inlier set is stable (Jaccard similarity > 0.97) OR it no
-///      longer grows and the residual RMS changes < `rms_rtol` (3%) OR fewer than
-///      6 pairs survive.
+///   4. Repeat until a round matches no more stars within `tol_px` than the best one
+///      before it OR the inlier set is stable (Jaccard similarity > 0.97) OR fewer
+///      than 6 pairs survive.
 ///
 /// **Gate:** callers MUST only invoke this when `seed_inliers < 50`.
 /// Easy frames (≥ 50 inliers) must use the existing single `refit_affine` path
 /// (byte-identical fast-path skip). This ensures the corpus gate is unaffected.
 ///
-/// Returns the best WCS found (maximising inlier count), or `None` if even
-/// the first refit fails.
+/// Returns the fit of the round with the most stars within `tol_px` (the later one on
+/// a tie), or `None` if even the first refit fails.
 fn refit_affine_iter(
     pairs: &[((f64, f64), (f64, f64))],
     image_center: (f64, f64),
@@ -969,7 +969,6 @@ fn refit_affine_iter(
 ) -> Option<WcsSolution> {
     const MAX_ITER: usize = 5;
     const SIGMA_CLIP: f64 = 3.0;
-    const RMS_RTOL: f64 = 0.03;
     const JACCARD_STABLE: f64 = 0.97;
 
     if pairs.len() < 6 {
@@ -977,7 +976,9 @@ fn refit_affine_iter(
     }
 
     let mut current_wcs = refit_affine(pairs, image_center, wcs)?;
-    let mut prev_rms = f64::MAX;
+    // The fit with the most stars within `tol_px` so far, and their number.
+    let mut best_wcs = current_wcs.clone();
+    let mut best_tight = 0usize;
     // Track the inlier index set from the previous iteration for Jaccard stability.
     let mut prev_pair_count: usize = pairs.len();
 
@@ -985,11 +986,31 @@ fn refit_affine_iter(
     // does for the single-refit path: tol_px * 2.0, capped).
     let refit_tol = (tol_px * 2.0).min(MAX_MATCH_PX);
 
-    for _iter in 0..MAX_ITER {
+    // One more look than refits: the last fit is judged too.
+    for iter in 0..=MAX_ITER {
         // Recount inliers + residuals with current WCS.
         let (_, rss, cur_pairs) =
             count_inliers(&current_wcs, cat_stars, image_pts, width, height, refit_tol);
         if cur_pairs.len() < 6 {
+            break;
+        }
+
+        let residuals: Vec<f64> = cur_pairs
+            .iter()
+            .map(|&((px, py), (dx, dy))| ((px - dx).powi(2) + (py - dy).powi(2)).sqrt())
+            .collect();
+
+        // The stars within `tol_px` judge the rounds, not the RMS: every pair lies
+        // within `refit_tol`, so a fit over a corner of the frame keeps the same RMS as
+        // it takes in more of it, and stopping there leaves a skewed matrix; and a later
+        // round can also be a worse one (#165).
+        let tight = residuals.iter().filter(|&&r| r <= tol_px).count();
+        let grows = tight > best_tight;
+        if tight >= best_tight {
+            best_tight = tight;
+            best_wcs = current_wcs.clone();
+        }
+        if !grows || iter == MAX_ITER {
             break;
         }
 
@@ -1001,24 +1022,11 @@ fn refit_affine_iter(
         let union = cur_pairs.len().max(prev_pair_count);
         let jaccard = if union > 0 { intersection as f64 / union as f64 } else { 1.0 };
 
-        // Convergence checks.
-        let rms_converged = prev_rms.is_finite()
-            && prev_rms > 0.0
-            && (prev_rms - rms).abs() / prev_rms <= RMS_RTOL;
-        let set_stable = jaccard >= JACCARD_STABLE;
-        // The RMS says nothing while the set still grows: every pair lies within
-        // `refit_tol`, so a fit over a corner of the frame keeps the same RMS as it
-        // takes in more of it, and stopping there leaves a skewed matrix (#165).
-        let still_growing = cur_pairs.len() > prev_pair_count;
-        if set_stable || (rms_converged && !still_growing) {
+        if jaccard >= JACCARD_STABLE {
             break;
         }
 
-        // σ-clip: compute per-pair residual distances, filter > 3σ.
-        let residuals: Vec<f64> = cur_pairs
-            .iter()
-            .map(|&((px, py), (dx, dy))| ((px - dx).powi(2) + (py - dy).powi(2)).sqrt())
-            .collect();
+        // σ-clip: drop the pairs with a residual over 3σ.
         let sigma = if rms > 0.0 { rms } else { 1.0 };
         let clipped: Vec<((f64, f64), (f64, f64))> = cur_pairs
             .into_iter()
@@ -1037,11 +1045,10 @@ fn refit_affine_iter(
         };
 
         prev_pair_count = clipped.len();
-        prev_rms = rms;
         current_wcs = next_wcs;
     }
 
-    Some(current_wcs)
+    Some(best_wcs)
 }
 
 // ---------------------------------------------------------------------------
@@ -2661,9 +2668,9 @@ fn decide_candidate(
             //
             // Robust path (< 50 seed inliers): iterative σ-clipped refit
             // (`refit_affine_iter`) that runs up to 5 rounds of refit →
-            // σ-clip → refit, stopping when the inlier set is stable (Jaccard >
-            // 0.97) or, once it no longer grows, when RMS change ≤ 3%. Only weak
-            // seeds pay this cost.
+            // σ-clip → refit, stopping when a round matches no more stars than the
+            // best one or the inlier set is stable (Jaccard > 0.97), and gives the
+            // best round's fit. Only weak seeds pay this cost.
             const ITER_REFIT_GATE: usize = 50;
             let refit_tol = (tol_px * 2.0).min(MAX_MATCH_PX);
             let final_wcs = if seed_pairs.len() >= 6 {
@@ -2749,7 +2756,6 @@ fn decide_candidate(
 
             let final_scale = final_wcs.pixel_scale_arcsec();
             let rms_px = if final_inliers > 0 { (final_rss / final_inliers as f64).sqrt() } else { 0.0 };
-            let rms_arcsec = rms_px * final_scale;
 
             v.accepted = true;
             v.final_inliers = final_inliers;
@@ -2789,7 +2795,7 @@ fn decide_candidate(
             // we skip the extra fit entirely.
             const PHASE4_RMS_FLOOR: f64 = 0.3;
 
-            let (sip_wcs, sip_rms_px, sip_rms_arcsec) = if cfg.fit_sip {
+            let (sip_wcs, sip_rms_px) = if cfg.fit_sip {
                 let t_sip = Instant::now();
                 let sip_result = if star_sigmas.is_some() {
                     // Precise profile: annealed, σ-weighted, σ-clipped SIP fit.
@@ -2926,7 +2932,7 @@ fn decide_candidate(
                                 over_2px = gt2,
                                 "SIP fit applied"
                             );
-                            (w, srms, srms * final_scale)
+                            (w, srms)
                         } else {
                             tracing::debug!(
                                 frame = %frame_name,
@@ -2935,7 +2941,7 @@ fn decide_candidate(
                                 rms_sip_px = srms,
                                 "SIP fit rejected — worse than linear"
                             );
-                            (final_wcs.clone(), rms_px, rms_arcsec)
+                            (final_wcs.clone(), rms_px)
                         }
                     }
                     None => {
@@ -2985,14 +2991,14 @@ fn decide_candidate(
                                     rms_raw_px = srms_raw,
                                     "SIP fit applied — refined fit refused, pass-1 fit kept"
                                 );
-                                (w_raw, srms_raw, srms_raw * final_scale)
+                                (w_raw, srms_raw)
                             }
-                            _ => (final_wcs.clone(), rms_px, rms_arcsec),
+                            _ => (final_wcs.clone(), rms_px),
                         }
                     }
                 }
             } else {
-                (final_wcs.clone(), rms_px, rms_arcsec)
+                (final_wcs.clone(), rms_px)
             };
 
             // The decision on the final (SIP) WCS ([1], §2.4): every image star of
@@ -3110,13 +3116,14 @@ fn decide_candidate(
             // Everything above judged the fit as it was made; the same map leaves
             // with its linear part in the CD matrix, where every reader looks for it.
             let sip_wcs = sip_wcs.with_linear_terms_in_cd();
+            let pixel_scale_arcsec = sip_wcs.pixel_scale_arcsec();
             Some(SolveSolution {
-                pixel_scale_arcsec: sip_wcs.pixel_scale_arcsec(),
+                pixel_scale_arcsec,
                 field_rotation_deg: sip_wcs.field_rotation_deg(),
                 matched_stars: scan.matched_stars,
                 total_detected,
                 rms_residual_px: sip_rms_px,
-                rms_residual_arcsec: sip_rms_arcsec,
+                rms_residual_arcsec: sip_rms_px * pixel_scale_arcsec,
                 inlier_ratio,
                 log10_odds: scan.log10_odds,
                 reference_stars_in_frame: refs.len(),
@@ -3864,12 +3871,12 @@ mod orchestrate_unit_tests {
 mod weak_refit_tests {
     use super::*;
 
-    /// Issue #165: a frame with a cubic distortion and a first match that is right in
-    /// one corner only, on a matrix skewed by 0.6 degrees. While the matched stars grow
-    /// out of that corner their RMS stands still; the refit must go on to the whole frame.
-    #[test]
-    fn the_refit_goes_on_while_it_takes_in_stars() {
-        let (w, h) = (6248.0, 4176.0);
+    const SIZE: (f64, f64) = (6248.0, 4176.0);
+
+    /// A frame with a cubic distortion of radial coefficient `k3` and a start that is right
+    /// at `corner` only, on a matrix skewed by `tan`: (start, catalogue, detections).
+    fn skewed_start(k3: f64, tan: f64, corner: (f64, f64)) -> (WcsSolution, Vec<CatalogStar>, Vec<(f64, f64)>) {
+        let (w, h) = SIZE;
         let step = 1.885 / 3600.0;
         let linear = |cd| WcsSolution { crpix: (w / 2.0, h / 2.0), crval: (312.0, 31.5), cd, sip_forward: None, sip_reverse: None };
         let truth = linear([[-step, 0.0], [0.0, step]]);
@@ -3880,18 +3887,26 @@ mod weak_refit_tests {
                 let x = 110.0 + 220.0 * i as f64 + ((i * 37 + j * 53) % 97) as f64;
                 let y = 110.0 + 215.0 * j as f64 + ((i * 61 + j * 29) % 89) as f64;
                 let (u, v) = (x - w / 2.0, y - h / 2.0);
-                let k = 1.0 + 3.8e-10 * (u * u + v * v);
+                let k = 1.0 + k3 * (u * u + v * v);
                 let (ra, dec) = truth.pixel_to_sky(x, y);
                 cat.push(CatalogStar { ra, dec, mag: 10.0 });
                 seen.push((w / 2.0 + u * k, h / 2.0 + v * k));
             }
         }
-        let tan = 0.6_f64.to_radians().tan();
         let mut start = linear([[-step, step * tan], [0.0, step]]);
         // Right at the corner's own star, wrong by the skew away from its row.
-        let corner = (1500.0, 900.0);
         let (at, want) = (start.pixel_to_sky(corner.0, corner.1), truth.pixel_to_sky(corner.0, corner.1));
         start.crval = (start.crval.0 + want.0 - at.0, start.crval.1 + want.1 - at.1);
+        (start, cat, seen)
+    }
+
+    /// Issue #165: a first match that is right in one corner only, on a matrix skewed by
+    /// 0.6 degrees. While the matched stars grow out of that corner their RMS stands
+    /// still; the refit must go on to the whole frame.
+    #[test]
+    fn the_refit_goes_on_while_it_takes_in_stars() {
+        let (w, h) = SIZE;
+        let (start, cat, seen) = skewed_start(3.8e-10, 0.6_f64.to_radians().tan(), (1500.0, 900.0));
         let tol = 1.6;
         let (n, _, pairs) = count_inliers(&start, &cat, &seen, w, h, tol);
         assert!((6..50).contains(&n), "a weak first match: {n}");
@@ -3899,5 +3914,19 @@ mod weak_refit_tests {
         let (all, _, _) = count_inliers(&fit, &cat, &seen, w, h, 2.0 * tol);
         let skew = ((-fit.cd[0][1]).atan2(fit.cd[1][1]) - (-fit.cd[1][0]).atan2(-fit.cd[0][0])).to_degrees();
         assert!(skew.abs() < 0.02, "the axes are {skew} degrees off square, {all} stars");
+    }
+
+    /// Issue #165, the review's replay: under a strong distortion a later round can match
+    /// fewer stars than the one before it. The refit gives the best round's fit.
+    #[test]
+    fn the_refit_never_ends_on_a_worse_round() {
+        let (w, h) = SIZE;
+        let (start, cat, seen) = skewed_start(-1.5e-9, 0.005, (2400.0, 1100.0));
+        let tol = 2.5;
+        let (n, _, pairs) = count_inliers(&start, &cat, &seen, w, h, tol);
+        assert_eq!(n, 30);
+        let fit = refit_affine_iter(&pairs, (w / 2.0, h / 2.0), &start, &cat, &seen, w, h, tol).unwrap();
+        let (tight, _, _) = count_inliers(&fit, &cat, &seen, w, h, tol);
+        assert!(tight >= 230, "{tight} stars");
     }
 }

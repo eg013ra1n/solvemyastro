@@ -13,8 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one column of the CD matrix, while the distortion fit held a part of the rotation in its linear terms. It is now the
   rotation of the whole map from pixels to the sky at the middle of the frame, the mean of the two axes. Five frames solved
   twice agree within 0.001 degrees, with each other and with the positions of their stars.
+- Near a pole the field rotation is counted from north at the middle of the frame. North at the projection's tangent point,
+  a few pixels away, can differ from it by tenths of a degree at Dec 89.9.
 - A frame that began with few matched stars could end with a skewed solution, right in one part of the frame and tens of
-  pixels off in the corners: the fit stopped while it was still taking in stars. It now goes on until no more come.
+  pixels off in the corners: the fit stopped while it was still taking in stars. It now goes on until no more come, and
+  keeps the round that matched the most.
+- `rms_residual_arcsec` is `rms_residual_px` times the `pixel_scale_arcsec` of the same solution. It used the scale of the
+  fit before the distortion.
 
 ### Changed
 
