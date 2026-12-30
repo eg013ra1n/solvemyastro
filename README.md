@@ -207,7 +207,8 @@ fn main() -> anyhow::Result<()> {
 The example also needs `anyhow = "1"`.
 
 - Pixels are 0-based. For a FITS header add 1 to `wcs.crpix`, and write every SIP
-  coefficient: the constant and linear ones (`A_0_0`, `A_1_0`, ...) are not zero.
+  coefficient: the constant ones (`A_0_0`, `B_0_0`) are not zero, nor are the
+  constant and linear ones of the reverse tables (`AP`, `BP`).
 - A search that found nothing returns an error that downcasts to `SolveFailure`,
   with the reason as a `FailureClass`.
 - `SolveConfig::walk_whole_sky = false` keeps a blind solve within the time and memory

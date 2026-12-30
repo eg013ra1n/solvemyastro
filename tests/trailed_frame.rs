@@ -47,6 +47,7 @@ fn solve_trailed(round: usize) -> anyhow::Result<SolveSolution> {
 fn a_frame_of_evenly_trailed_stars_solves_around_its_position() {
     let sol = solve_trailed(40).expect("the trailed stars match the catalog");
     assert!((sol.pixel_scale_arcsec / SCALE - 1.0).abs() < 1e-3, "scale {}", sol.pixel_scale_arcsec);
+    assert_eq!(sol.rms_residual_arcsec, sol.rms_residual_px * sol.pixel_scale_arcsec);
     assert!(sol.matched_stars >= 100, "matched {}", sol.matched_stars);
 }
 

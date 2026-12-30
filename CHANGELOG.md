@@ -14,6 +14,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   soon as the quad index has found nothing. It is for a program with little memory, such as a service that solves pictures:
   after an empty index the widest fields are otherwise still looked for over the whole sky, and that can take gigabytes.
 
+### Fixed
+
+- The field rotation could be off by up to 0.6 degrees, and two solves of one frame could give two angles. It was read from
+  one column of the CD matrix, while the distortion fit held a part of the rotation in its linear terms. It is now the
+  rotation of the whole map from pixels to the sky at the middle of the frame, the mean of the two axes. Five frames solved
+  twice agree within 0.001 degrees, with each other and with the positions of their stars.
+- Near a pole the field rotation is counted from north at the middle of the frame. North at the projection's tangent point,
+  a few pixels away, can differ from it by tenths of a degree at Dec 89.9.
+- A frame that began with few matched stars could end with a skewed solution, right in one part of the frame and tens of
+  pixels off in the corners: the fit stopped while it was still taking in stars. It now goes on until no more come, and
+  keeps the round that matched the most.
+- `rms_residual_arcsec` is `rms_residual_px` times the `pixel_scale_arcsec` of the same solution. It used the scale of the
+  fit before the distortion.
+
+### Changed
+
+- The linear terms of the distortion are in the CD matrix, as the SIP convention has it: `A_1_0`, `A_0_1`, `B_1_0` and
+  `B_0_1` of a solution are zero, and a program that reads the CD matrix alone gets the right scale and angle. The map from
+  pixels to the sky is the same.
+- `pixel_scale_arcsec` is the scale at the middle of the frame. It was a mean over the matched stars, and differs from it by
+  the distortion: 0.2 % on a 411 mm refractor with an APS-C sensor.
+
 ## [0.5.0] — 2026-12-28
 
 ### Added
